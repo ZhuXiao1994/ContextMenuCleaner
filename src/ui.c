@@ -1,9 +1,11 @@
-/* ui.c - the main window: scope tree, virtual list, detail pane, actions.
+/* ui.c - the main window.
  *
- * Two ways to pick what you are editing:
- *   1. browse the scope tree (by category, by file type, ...)
- *   2. point at a real file or folder and see exactly what its context menu
- *      will contain - this is the "why is my menu so full?" view.
+ * Two ways to look at the same thing:
+ *   - 模拟菜单 (default for a picked target): the *real* menu, built by asking
+ *     the shell to populate one, so it matches what Explorer shows item for
+ *     item - same names, same order, same separators.
+ *   - 注册表明细: the registry-level view, where a single junk item can be
+ *     traced to the key that owns it.
  */
 #include "util.h"
 #include "reg.h"
@@ -12,6 +14,7 @@
 #include "act.h"
 #include "osver.h"
 #include "pick.h"
+#include "menu.h"
 #include <commctrl.h>
 #include <shellapi.h>
 
@@ -26,7 +29,7 @@
 #define IDC_BTN_BASE    1100
 
 enum {
-    BTN_PICKFILE = 0, BTN_PICKDIR, BTN_REFRESH, BTN_DISABLE, BTN_ENABLE,
+    BTN_PICKFILE = 0, BTN_PICKDIR, BTN_VIEW, BTN_REFRESH, BTN_DISABLE, BTN_ENABLE,
     BTN_BLOCK, BTN_DELETE, BTN_BACKUP, BTN_UNDO, BTN_CLASSIC, BTN_COUNT
 };
 
@@ -38,6 +41,7 @@ enum {
 #define COL_STATE 2
 #define COL_HIVE  3
 #define COL_CMD   4
+#define COL_COUNT 5
 
 static HWND g_main, g_tree, g_list, g_detail, g_search, g_status, g_searchlabel, g_targetlabel;
 static HWND g_btn[BTN_COUNT];
@@ -50,10 +54,21 @@ static UINT      g_vis_n, g_vis_cap;
 static WCHAR     g_filter[128];
 static WCHAR     g_target[SCOPE_PARAM];
 
+static MenuRow  *g_rows;          /* live menu rows (模拟菜单 view) */
+static UINT      g_rows_n;
+static MenuHandlerItem *g_hitems; /* which handler owns which menu item */
+static UINT      g_hitems_n;
+static WCHAR     g_hitems_for[SCOPE_PARAM];   /* target the table belongs to */
+static BOOL      g_view_menu;     /* TRUE = mock menu, FALSE = registry list */
+
 static Scope   **g_nodes;
 static UINT      g_nodes_n, g_nodes_cap;
 static HTREEITEM g_ext_root, g_target_root;
 static BOOL      g_loading;
+
+/* defined further down, needed by the detail/action code above them */
+static Entry *find_handler_entry(const WCHAR *clsid);
+static Entry *action_entry_at_row(int row);
 
 /* ------------------------------------------------------------- helpers */
 
@@ -103,15 +118,23 @@ static const WCHAR *menu_mode_text(void)
 
 static void update_status(void)
 {
-    UINT i, active = 0, off = 0;
-    WCHAR buf[512];
+    UINT i, active = 0, off = 0, mapped = 0;
+    WCHAR buf[600];
 
     for (i = 0; i < g_entries.n; i++) {
         if (entry_is_active(g_entries.v[i])) active++; else off++;
     }
-    wfmt(buf, 512, L"%s · %s   |   共 %u 项（显示 %u 项）  启用 %u  已禁用/屏蔽 %u%s",
-         os_label(), menu_mode_text(), g_entries.n, g_vis_n, active, off,
-         g_filter[0] ? L"  [已过滤]" : L"");
+    if (g_view_menu) {
+        for (i = 0; i < g_rows_n; i++)
+            if (g_rows[i].entry >= 0 || g_rows[i].handler[0]) mapped++;
+        wfmt(buf, 600, L"%s · %s   |   模拟菜单 %u 项（显示 %u，其中 %u 项可禁用/屏蔽）%s",
+             os_label(), menu_mode_text(), g_rows_n, g_vis_n, mapped,
+             g_filter[0] ? L"  [已过滤]" : L"");
+    } else {
+        wfmt(buf, 600, L"%s · %s   |   共 %u 项（显示 %u 项）  启用 %u  已禁用/屏蔽 %u%s",
+             os_label(), menu_mode_text(), g_entries.n, g_vis_n, active, off,
+             g_filter[0] ? L"  [已过滤]" : L"");
+    }
     set_status(buf);
 }
 
@@ -129,21 +152,53 @@ static void update_target_label(void)
 
 /* --------------------------------------------------------- virtual list */
 
+/* ------------------------------------------------- display list (2 modes) */
+
+static UINT disp_count(void)
+{
+    return g_view_menu ? g_rows_n : g_entries.n;
+}
+
+/* Entry behind display index i, or NULL when the row has no registry key
+ * (a shell built-in, or an item a COM handler generates on the fly). */
+static Entry *disp_entry(UINT i)
+{
+    if (g_view_menu) {
+        if (i >= g_rows_n || g_rows[i].entry < 0) return NULL;
+        return g_entries.v[g_rows[i].entry];
+    }
+    return i < g_entries.n ? g_entries.v[i] : NULL;
+}
+
+static BOOL disp_matches(UINT i)
+{
+    if (!g_filter[0]) return TRUE;
+
+    if (g_view_menu) {
+        MenuRow *r = &g_rows[i];
+        Entry *e = disp_entry(i);
+        if (wcontains_i(r->text, g_filter) || wcontains_i(r->verb, g_filter)) return TRUE;
+        if (e && (wcontains_i(e->title, g_filter) || wcontains_i(e->owner, g_filter) ||
+                  wcontains_i(e->target, g_filter) || wcontains_i(e->clsid, g_filter)))
+            return TRUE;
+        return FALSE;
+    }
+
+    {
+        Entry *e = g_entries.v[i];
+        return wcontains_i(e->title, g_filter) || wcontains_i(e->name, g_filter) ||
+               wcontains_i(e->target, g_filter) || wcontains_i(e->owner, g_filter) ||
+               wcontains_i(e->clsid, g_filter);
+    }
+}
+
 static void rebuild_visible(void)
 {
-    UINT i;
+    UINT i, n = disp_count();
 
     g_vis_n = 0;
-    for (i = 0; i < g_entries.n; i++) {
-        Entry *e = g_entries.v[i];
-        if (g_filter[0]) {
-            if (!wcontains_i(e->title, g_filter) &&
-                !wcontains_i(e->name, g_filter) &&
-                !wcontains_i(e->target, g_filter) &&
-                !wcontains_i(e->owner, g_filter) &&
-                !wcontains_i(e->clsid, g_filter))
-                continue;
-        }
+    for (i = 0; i < n; i++) {
+        if (!disp_matches(i)) continue;
         if (g_vis_n == g_vis_cap) {
             g_vis_cap = g_vis_cap ? g_vis_cap * 2 : 256;
             g_vis = (UINT *)xrealloc(g_vis, (size_t)g_vis_cap * sizeof(UINT));
@@ -158,7 +213,79 @@ static void rebuild_visible(void)
 static Entry *entry_at_row(int row)
 {
     if (row < 0 || (UINT)row >= g_vis_n) return NULL;
-    return g_entries.v[g_vis[row]];
+    return disp_entry(g_vis[row]);
+}
+
+static MenuRow *menurow_at_row(int row)
+{
+    if (!g_view_menu || row < 0 || (UINT)row >= g_vis_n) return NULL;
+    return &g_rows[g_vis[row]];
+}
+
+/* --------------------------------------------------- menu row painting */
+
+/* Painted by hand so the list reads like the real popup menu: separators as
+ * lines, the accelerator right-aligned, a chevron for submenus. */
+static void draw_menu_row(LPNMLVCUSTOMDRAW cd)
+{
+    UINT row = (UINT)cd->nmcd.dwItemSpec;
+    MenuRow *r = menurow_at_row((int)row);
+    HDC dc = cd->nmcd.hdc;
+    RECT rc;
+    BOOL sel;
+
+    if (!r) return;
+    if (!ListView_GetItemRect(g_list, (int)row, &rc, LVIR_BOUNDS)) return;
+
+    if (r->flags & MR_SEP) {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(214, 214, 214));
+        if (pen) {
+            HGDIOBJ old = SelectObject(dc, pen);
+            int y = (rc.top + rc.bottom) / 2;
+            MoveToEx(dc, rc.left + 6, y, NULL);
+            LineTo(dc, rc.right - 6, y);
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
+        return;
+    }
+
+    sel = (SendMessageW(g_list, LVM_GETITEMSTATE, (WPARAM)row, LVIS_SELECTED)
+           & LVIS_SELECTED) != 0;
+    if (sel) {
+        FillRect(dc, &rc, GetSysColorBrush(COLOR_HIGHLIGHT));
+        SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+    } else {
+        FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
+        SetTextColor(dc, (r->flags & MR_DISABLED) ? RGB(150, 150, 150)
+                                                  : GetSysColor(COLOR_WINDOWTEXT));
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g_font);
+
+    rc.left += 14;
+    rc.right -= 10;
+
+    if (r->flags & MR_SUBMENU) {
+        RECT a = rc;
+        a.left = a.right - 14;
+        DrawTextW(dc, L"\u25B8", -1, &a,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        rc.right -= 20;
+    }
+    if (r->accel[0]) {
+        SIZE sz;
+        RECT a;
+        if (GetTextExtentPoint32W(dc, r->accel, (int)wlen(r->accel), &sz)) {
+            a = rc;
+            a.left = a.right - sz.cx - 4;
+            DrawTextW(dc, r->accel, -1, &a,
+                      DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            rc.right -= sz.cx + 20;
+        }
+    }
+    DrawTextW(dc, r->text, -1, &rc,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
 /* Nothing selected while a target is loaded: explain where the rows come from. */
@@ -199,13 +326,9 @@ static void detail_target_summary(void)
     SetWindowTextW(g_detail, buf);
 }
 
-static void update_detail(void)
+static void show_entry_detail(Entry *e)
 {
-    int sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
-    Entry *e = entry_at_row(sel);
     WCHAR buf[3200], st[80], path[1200];
-
-    if (!e) { detail_target_summary(); return; }
 
     state_text(e, st, 80);
     entry_fullpath(e, path, 1200);
@@ -221,21 +344,113 @@ static void update_detail(void)
     SetWindowTextW(g_detail, buf);
 }
 
+/* A row the shell produced that has no single registry key behind it. */
+static void detail_unmapped(const MenuRow *r)
+{
+    WCHAR buf[1600];
+
+    wfmt(buf, 1600,
+         L"菜单项: %s\r\n"
+         L"类型: 系统内置项\r\n\r\n"
+         L"这一项由资源管理器自己生成（剪切、复制、属性、发送到之类），\r\n"
+         L"注册表里没有对应的键，也不应该被关掉。\r\n",
+         r->text);
+    if (r->verb[0]) { wcat(buf, 1600, L"动词名: "); wcat(buf, 1600, r->verb); wcat(buf, 1600, L"\r\n"); }
+    SetWindowTextW(g_detail, buf);
+}
+
+/* A row generated at runtime by a COM handler: the actionable thing is the
+ * handler, not the row. */
+static void detail_handler_row(const MenuRow *r, Entry *h)
+{
+    WCHAR buf[2400], path[1200];
+
+    entry_fullpath(h, path, 1200);
+    wfmt(buf, 2400,
+         L"菜单项: %s\r\n"
+         L"提供者: %s（COM 处理器）\r\n\r\n"
+         L"这一项是处理器在运行时生成的，注册表里没有单独的键。\r\n"
+         L"点「屏蔽」可以停用整个处理器：它贡献的所有菜单项都会消失，\r\n"
+         L"而且随时可以用「撤销」恢复。\r\n\r\n"
+         L"注册表路径: %s\r\n",
+         r->text, h->title[0] ? h->title : h->name, path);
+    if (h->target[0]) {
+        wcat(buf, 2400, L"文件: ");
+        wcat(buf, 2400, h->target);
+        wcat(buf, 2400, L"\r\n");
+    }
+    SetWindowTextW(g_detail, buf);
+}
+
+static void detail_menu_summary(void)
+{
+    WCHAR buf[2400], line[400];
+    UINT i, mapped = 0;
+
+    for (i = 0; i < g_rows_n; i++) if (g_rows[i].entry >= 0) mapped++;
+
+    wfmt(buf, 2400, L"目标：%s\r\n模拟菜单：%u 项，其中 %u 项能定位到注册表键。\r\n\r\n",
+         g_target, g_rows_n, mapped);
+    wcat(buf, 2400, L"这个列表是让系统自己把菜单搭出来的，所以名称、顺序、分隔线和\r\n");
+    wcat(buf, 2400, L"真实右键菜单一致。选中一项即可查看来源并禁用。\r\n");
+
+    if (os_is_win11() && !act_classic_menu_enabled())
+        wcat(buf, 2400, L"\r\nWin11 新式菜单下，这些项出现在「显示更多选项」里。\r\n");
+
+    if (g_rows_n) {
+        wcat(buf, 2400, L"\r\n菜单内容：\r\n");
+        for (i = 0; i < g_rows_n; i++) {
+            if (g_rows[i].flags & MR_SEP) continue;
+            wfmt(line, 400, L"    %s%s\r\n", g_rows[i].text,
+                 g_rows[i].entry >= 0 ? L"" : L"   (系统项)");
+            wcat(buf, 2400, line);
+        }
+    }
+    SetWindowTextW(g_detail, buf);
+}
+
+static void update_detail(void)
+{
+    int sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+    MenuRow *r = menurow_at_row(sel);
+    Entry *e = entry_at_row(sel);
+
+    if (g_view_menu) {
+        if (!r) { detail_menu_summary(); return; }
+        if (r->flags & MR_SEP) { SetWindowTextW(g_detail, L""); return; }
+        if (e) { show_entry_detail(e); return; }
+        {
+            Entry *h = find_handler_entry(r->handler);
+            if (h) { detail_handler_row(r, h); return; }
+        }
+        detail_unmapped(r);
+        return;
+    }
+
+    if (!e) { detail_target_summary(); return; }
+    show_entry_detail(e);
+}
+
 static void update_buttons(void)
 {
     int sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
-    Entry *e = entry_at_row(sel);
+    Entry *e = action_entry_at_row(sel);
     BOOL have = (e != NULL);
+    BOOL handler_row = have && e->kind == KIND_SHELLEX;
     BOOL w11 = os_is_win11();
 
     EnableWindow(g_btn[BTN_DISABLE], have && e->kind == KIND_VERB && !(e->state & SB_LEGACYDISABLE));
     EnableWindow(g_btn[BTN_ENABLE],  have && e->kind == KIND_VERB &&  (e->state & SB_LEGACYDISABLE));
     EnableWindow(g_btn[BTN_BLOCK],   have && (e->clsid[0] != 0));
-    EnableWindow(g_btn[BTN_DELETE],  have && e->kind != KIND_OPENWITH && e->hive == HIVE_HKCU);
+    EnableWindow(g_btn[BTN_DELETE],  have && !handler_row &&
+                 e->kind != KIND_OPENWITH && e->hive == HIVE_HKCU);
     EnableWindow(g_btn[BTN_UNDO],    act_has_journal());
     EnableWindow(g_btn[BTN_CLASSIC], w11);
     SetWindowTextW(g_btn[BTN_CLASSIC], !w11 ? L"经典菜单(不适用)"
                      : act_classic_menu_enabled() ? L"关闭经典菜单" : L"恢复经典菜单");
+
+    EnableWindow(g_btn[BTN_VIEW], g_target[0] != 0);
+    SetWindowTextW(g_btn[BTN_VIEW], g_view_menu ? L"视图：模拟菜单" : L"视图：注册表明细");
 }
 
 /* ------------------------------------------------------------- scanning */
@@ -252,11 +467,250 @@ static void clear_list_selection(void)
     SendMessageW(g_list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&it);
 }
 
+/* ------------------------------------------------------- live menu rows */
+
+/* Which COM handler produced this menu row, if any. */
+static const WCHAR *handler_for_row(const MenuRow *r)
+{
+    UINT i;
+
+    if (r->verb[0]) {
+        for (i = 0; i < g_hitems_n; i++)
+            if (g_hitems[i].verb[0] && wequal_i(g_hitems[i].verb, r->verb))
+                return g_hitems[i].clsid;
+    }
+    if (r->text[0]) {
+        for (i = 0; i < g_hitems_n; i++)
+            if (g_hitems[i].text[0] && wequal_i(g_hitems[i].text, r->text))
+                return g_hitems[i].clsid;
+    }
+    return NULL;
+}
+
+static Entry *find_handler_entry(const WCHAR *clsid)
+{
+    UINT i;
+
+    if (!clsid || !clsid[0]) return NULL;
+    for (i = 0; i < g_entries.n; i++) {
+        Entry *e = g_entries.v[i];
+        if (e->kind == KIND_SHELLEX && e->clsid[0] && wequal_i(e->clsid, clsid))
+            return e;
+    }
+    return NULL;
+}
+
+/* The entry an action applies to: the row's own key, or the COM handler that
+ * generated the row. */
+static Entry *action_entry_at_row(int row)
+{
+    Entry *e = entry_at_row(row);
+    MenuRow *r;
+
+    if (e) return e;
+    r = menurow_at_row(row);
+    if (r) return find_handler_entry(r->handler);
+    return NULL;
+}
+
+/* Tie a menu row back to the registry entry that produced it. The canonical
+ * verb name from GetCommandString() is exact for static verbs; the display
+ * text is the fallback. Rows with neither are shell built-ins or items a COM
+ * handler generates at runtime - they have no single key to switch off. */
+static int map_row(const MenuRow *r)
+{
+    UINT i;
+
+    if (r->verb[0]) {
+        for (i = 0; i < g_entries.n; i++) {
+            Entry *e = g_entries.v[i];
+            if (e->kind == KIND_VERB && wequal_i(e->name, r->verb)) return (int)i;
+        }
+    }
+    if (r->text[0]) {
+        for (i = 0; i < g_entries.n; i++) {
+            Entry *e = g_entries.v[i];
+            if (e->title[0] && wequal_i(e->title, r->text)) return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Which handler owns which menu item. Runs in its own worker pass and is
+ * retried past handlers that crash the process, so one bad shell extension
+ * costs us its own rows, not the whole table. */
+static void load_handler_items(void)
+{
+    WCHAR exe[MAX_PATH], tmp[MAX_PATH], tdir[MAX_PATH];
+    WCHAR cmd[MAX_PATH * 4 + 96];
+    WCHAR skip[3][48];
+    UINT skip_n = 0, attempt, k;
+
+    if (g_scope.id != SCOPE_TARGET || !g_target[0]) return;
+
+    /* The attribution only depends on the target, not on our edits, so keep it
+     * across refreshes - re-running it costs a process spawn plus a retry. */
+    if (g_hitems && g_hitems_for[0] && wequal_i(g_hitems_for, g_target)) return;
+
+    xfree(g_hitems);
+    g_hitems = NULL;
+    g_hitems_n = 0;
+    g_hitems_for[0] = 0;
+
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    GetTempPathW(MAX_PATH, tdir);
+    wfmt(tmp, MAX_PATH, L"%srkm-handlers-%u.txt", tdir, (unsigned)GetCurrentProcessId());
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        DWORD rc = 1;
+        WCHAR last[48];
+
+        wfmt(cmd, MAX_PATH * 4 + 96, L"\"%s\" --handlerdump \"%s\" \"%s\"",
+             exe, tmp, g_target);
+        for (k = 0; k < skip_n; k++) {
+            wcat(cmd, MAX_PATH * 4 + 96, L" \"");
+            wcat(cmd, MAX_PATH * 4 + 96, skip[k]);
+            wcat(cmd, MAX_PATH * 4 + 96, L"\"");
+        }
+
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                            NULL, NULL, &si, &pi))
+            break;
+        WaitForSingleObject(pi.hProcess, 30000);
+        GetExitCodeProcess(pi.hProcess, &rc);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        last[0] = 0;
+        menu_load_handlers(tmp, &g_hitems, &g_hitems_n, last, 48);
+        if (rc == 0) break;                       /* clean run */
+
+        /* crashed: keep what we got, skip the handler it died on, try again */
+        if (skip_n >= 3 || !last[0]) break;
+        wcpy(skip[skip_n], 48, last);
+        skip_n++;
+        xfree(g_hitems);
+        g_hitems = NULL;
+        g_hitems_n = 0;
+    }
+
+    wcpy(g_hitems_for, SCOPE_PARAM, g_target);
+    DeleteFileW(tmp);
+}
+
+/* Ask the shell itself for the menu, in a child process: populating a menu
+ * loads every registered shell extension into the process, and one broken
+ * third-party handler must not be able to take this window down with it. */
+static BOOL load_menu_rows(void)
+{
+    WCHAR exe[MAX_PATH], tmp[MAX_PATH], tdir[MAX_PATH], cmd[MAX_PATH * 3 + 16];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    UINT i;
+    BOOL ok;
+
+    xfree(g_rows);
+    g_rows = NULL;
+    g_rows_n = 0;
+
+    if (g_scope.id != SCOPE_TARGET || !g_target[0]) return FALSE;
+
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    GetTempPathW(MAX_PATH, tdir);
+    wfmt(tmp, MAX_PATH, L"%srkm-menu-%u.txt", tdir, (unsigned)GetCurrentProcessId());
+    DeleteFileW(tmp);
+    wfmt(cmd, MAX_PATH * 3 + 16, L"\"%s\" --menudump \"%s\" \"%s\"", exe, tmp, g_target);
+
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                       NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 30000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    ok = menu_load(tmp, &g_rows, &g_rows_n, NULL, NULL);
+    DeleteFileW(tmp);
+    if (!ok) {
+        xfree(g_rows); g_rows = NULL; g_rows_n = 0;
+        return FALSE;
+    }
+
+    load_handler_items();            /* separate, crash-tolerant pass */
+
+    for (i = 0; i < g_rows_n; i++) {
+        const WCHAR *h;
+        g_rows[i].entry = map_row(&g_rows[i]);
+        h = handler_for_row(&g_rows[i]);
+        if (h) wcpy(g_rows[i].handler, 48, h);
+    }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------ list styling */
+
+static const int g_techw[COL_COUNT] = { 230, 90, 110, 90, 420 };
+static HIMAGELIST g_il;
+
+static void apply_view_style(void)
+{
+    LONG style = GetWindowLongW(g_list, GWL_STYLE);
+    RECT rc;
+    int i;
+
+    if (g_view_menu) style |= LVS_NOCOLUMNHEADER;
+    else             style &= ~LVS_NOCOLUMNHEADER;
+    SetWindowLongW(g_list, GWL_STYLE, style);
+    SetWindowPos(g_list, NULL, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
+    GetClientRect(g_list, &rc);
+    if (g_view_menu) {
+        SendMessageW(g_list, LVM_SETCOLUMNWIDTH, COL_NAME, rc.right);
+        for (i = 1; i < COL_COUNT; i++)
+            SendMessageW(g_list, LVM_SETCOLUMNWIDTH, i, 0);
+        if (!g_il) g_il = ImageList_Create(1, 24, ILC_COLOR4, 1, 1);
+        SendMessageW(g_list, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)g_il);
+    } else {
+        for (i = 0; i < COL_COUNT; i++)
+            SendMessageW(g_list, LVM_SETCOLUMNWIDTH, i, g_techw[i]);
+        SendMessageW(g_list, LVM_SETIMAGELIST, LVSIL_SMALL, 0);
+    }
+}
+
+static void set_view(BOOL menu)
+{
+    if (g_view_menu == menu) return;
+
+    if (menu) {
+        HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+        g_view_menu = TRUE;
+        load_menu_rows();
+        SetCursor(old);
+    } else {
+        g_view_menu = FALSE;
+        xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+    }
+
+    apply_view_style();
+    clear_list_selection();
+    rebuild_visible();
+    update_detail();
+    update_buttons();
+}
+
 static void load_scope(const Scope *sc)
 {
     HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
 
     g_scope = *sc;
+    if (sc->id != SCOPE_TARGET) g_view_menu = FALSE;   /* menu view needs a target */
+
     g_loading = TRUE;
     if (sc->id == 0) {
         el_clear(&g_entries);
@@ -265,6 +719,13 @@ static void load_scope(const Scope *sc)
     }
     g_loading = FALSE;
 
+    if (g_view_menu) {
+        load_menu_rows();
+    } else {
+        xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+    }
+
+    apply_view_style();
     clear_list_selection();
     rebuild_visible();
     update_target_label();
@@ -324,6 +785,7 @@ static void load_target(const WCHAR *path)
 
     if (!path || !*path) return;
     wcpy(g_target, SCOPE_PARAM, path);
+    g_view_menu = TRUE;      /* a concrete target defaults to the mock menu */
 
     if (g_scope.id == SCOPE_TARGET && wequal_i(g_scope.param, path)) {
         update_target_label();
@@ -352,6 +814,20 @@ static void do_pick(BOOL folder)
         return;
     }
     load_target(path);
+}
+
+static void do_toggle_view(void)
+{
+    if (!g_target[0]) { set_status(L"请先选择文件或文件夹。"); return; }
+
+    if (g_view_menu) { set_view(FALSE); return; }
+
+    /* going back to the menu view: make sure we are looking at the target */
+    if (g_scope.id != SCOPE_TARGET || !wequal_i(g_scope.param, g_target)) {
+        load_target(g_target);
+        return;
+    }
+    set_view(TRUE);
 }
 
 /* --------------------------------------------------------------- actions */
@@ -387,7 +863,7 @@ static void do_action(int btn)
     }
 
     for (k = 0; k < n; k++) {
-        Entry *e = entry_at_row((int)rows[k]);
+        Entry *e = action_entry_at_row((int)rows[k]);
         BOOL ok = FALSE;
         err[0] = 0;
         if (!e) continue;
@@ -464,7 +940,7 @@ static void do_classic(void)
 
 /* ------------------------------------------------------------- window */
 
-static const int g_bw[BTN_COUNT] = { 96, 104, 56, 56, 56, 62, 56, 56, 56, 100 };
+static const int g_bw[BTN_COUNT] = { 96, 104, 120, 56, 56, 56, 62, 56, 56, 56, 100 };
 
 static void layout_children(int w, int h)
 {
@@ -488,7 +964,7 @@ static void layout_children(int w, int h)
 static void create_controls(HWND parent)
 {
     static const WCHAR *labels[BTN_COUNT] = {
-        L"选择文件…", L"选择文件夹…", L"刷新", L"禁用", L"启用",
+        L"选择文件…", L"选择文件夹…", L"视图：模拟菜单", L"刷新", L"禁用", L"启用",
         L"屏蔽", L"删除", L"备份", L"撤销", L"经典菜单"
     };
     LVCOLUMNW col;
@@ -563,6 +1039,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SIZE:
         layout_children(LOWORD(lp), HIWORD(lp));
+        if (g_view_menu && g_list) {
+            RECT rc;
+            GetClientRect(g_list, &rc);
+            SendMessageW(g_list, LVM_SETCOLUMNWIDTH, COL_NAME, rc.right);
+        }
         return 0;
 
     case WM_GETMINMAXINFO: {
@@ -607,6 +1088,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             switch (id - IDC_BTN_BASE) {
             case BTN_PICKFILE: do_pick(FALSE); break;
             case BTN_PICKDIR:  do_pick(TRUE); break;
+            case BTN_VIEW:     do_toggle_view(); break;
             case BTN_REFRESH:  load_scope(&g_scope); break;
             case BTN_DISABLE:
             case BTN_ENABLE:
@@ -651,9 +1133,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 NMLVDISPINFOW *di = (NMLVDISPINFOW *)lp;
                 static WCHAR buf[600];
                 Entry *e = entry_at_row(di->item.iItem);
+                MenuRow *mr = menurow_at_row(di->item.iItem);
                 if (di->item.mask & LVIF_TEXT) {
                     buf[0] = 0;
-                    if (e) {
+                    if (g_view_menu) {
+                        if (mr && di->item.iSubItem == COL_NAME) wcpy(buf, 600, mr->text);
+                    } else if (e) {
                         switch (di->item.iSubItem) {
                         case COL_NAME:  wcpy(buf, 600, e->title); break;
                         case COL_KIND:  wcpy(buf, 600, kind_name(e->kind)); break;
@@ -676,7 +1161,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 LPNMLVCUSTOMDRAW cd = (LPNMLVCUSTOMDRAW)lp;
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
                 if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                    Entry *e = entry_at_row((int)cd->nmcd.dwItemSpec);
+                    Entry *e;
+                    if (g_view_menu) { draw_menu_row(cd); return CDRF_SKIPDEFAULT; }
+                    e = entry_at_row((int)cd->nmcd.dwItemSpec);
                     if (!e) cd->clrText = GetSysColor(COLOR_WINDOWTEXT);
                     else if (e->state & (SB_LEGACYDISABLE | SB_BLOCKED | SB_PROGRAMMATIC))
                         cd->clrText = RGB(150, 150, 150);
@@ -688,8 +1175,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             case NM_DBLCLK: {
-                Entry *e = entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
-                                                          (WPARAM)-1, LVNI_SELECTED));
+                Entry *e = action_entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
+                                                                 (WPARAM)-1, LVNI_SELECTED));
                 if (e && e->kind == KIND_VERB)
                     do_action((e->state & SB_LEGACYDISABLE) ? BTN_ENABLE : BTN_DISABLE);
                 return 0;
@@ -745,6 +1232,8 @@ int ui_run(HINSTANCE inst, int show)
     g_vis = NULL; g_vis_n = 0; g_vis_cap = 0;
     g_filter[0] = 0;
     g_target[0] = 0;
+    g_view_menu = FALSE;
+    g_rows = NULL; g_rows_n = 0;
     g_scope.id = SCOPE_ALLFILES;
 
     rc.left = 0; rc.top = 0; rc.right = w; rc.bottom = h;
@@ -778,6 +1267,8 @@ int ui_run(HINSTANCE inst, int show)
 
     el_free(&g_entries);
     xfree(g_vis);
+    xfree(g_rows);
+    xfree(g_hitems);
     nodes_free();
     xfree(g_nodes);
     return (int)msg.wParam;

@@ -1,0 +1,477 @@
+#include "menu.h"
+#include "model.h"
+#include "scan.h"
+#include <objbase.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+
+/* ---------------------------------------------------------------- writing */
+
+static void put16(Buf *b, const WCHAR *s)
+{
+    buf_add(b, s, wlen(s) * sizeof(WCHAR));
+}
+
+/* Same, but straight to a file handle - the handler pass must survive a crash. */
+static BOOL put16h(HANDLE h, const WCHAR *s)
+{
+    DWORD written = 0;
+    return WriteFile(h, s, (DWORD)(wlen(s) * sizeof(WCHAR)), &written, NULL);
+}
+
+/* Menu text arrives as "打开(&O)\tCtrl+O" - split off the accelerator and drop
+ * the '&' marker so the mock menu reads exactly like the real one. */
+static void split_label(const WCHAR *raw, WCHAR *text, size_t tcap,
+                        WCHAR *accel, size_t acap)
+{
+    size_t i = 0;
+    const WCHAR *p = raw;
+
+    if (acap) accel[0] = 0;
+    while (*p && *p != L'\t') {
+        if (*p == L'&') { p++; continue; }
+        if (i + 1 < tcap) text[i++] = *p;
+        p++;
+    }
+    text[i] = 0;
+    if (*p == L'\t' && accel && acap) wcpy(accel, acap, p + 1);
+}
+
+/* Menu text may contain our field separator; keep the format parseable. */
+static void scrub(WCHAR *s)
+{
+    for (; *s; s++) if (*s == L'|' || *s == L'\r' || *s == L'\n') *s = L' ';
+}
+
+/* SHParseDisplayName rejects "C:\a\\b", and paths reaching us from drag&drop or
+ * WM_COPYDATA are not guaranteed to be tidy. Collapse duplicates, keeping a
+ * leading UNC "\\". */
+static void clean_path(const WCHAR *in, WCHAR *out, size_t cap)
+{
+    size_t i = 0, lead = (in[0] == L'\\' && in[1] == L'\\') ? 2 : 0;
+
+    for (; *in && i + 1 < cap; in++) {
+        if (*in == L'\\' && in[1] == L'\\' && i >= lead) continue;
+        out[i++] = *in;
+    }
+    out[i] = 0;
+}
+
+/* ---------------------------------------------------- handler attribution */
+
+/* Text + canonical verb of one menu item; separators yield empty strings. */
+static void read_item(IContextMenu *cm, HMENU hm, int i,
+                      WCHAR *text, size_t tcap, WCHAR *verb, size_t vcap)
+{
+    MENUITEMINFOW mii;
+    WCHAR raw[300];
+
+    text[0] = 0;
+    verb[0] = 0;
+
+    memset(&mii, 0, sizeof(mii));
+    raw[0] = 0;
+    mii.cbSize = sizeof(mii);
+    mii.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STRING;
+    mii.dwTypeData = raw;
+    mii.cch = 300;
+    if (!GetMenuItemInfoW(hm, (UINT)i, TRUE, &mii)) return;
+    if (mii.fType & MFT_SEPARATOR) return;
+
+    split_label(raw, text, tcap, NULL, 0);
+    scrub(text);
+    if (mii.wID && cm) {
+        if (cm->lpVtbl->GetCommandString(cm, (UINT_PTR)(mii.wID - 1), GCS_VERBW,
+                                         NULL, (LPSTR)verb, (UINT)vcap) != S_OK)
+            verb[0] = 0;
+        else
+            scrub(verb);
+    }
+}
+
+/* Most junk in a menu comes from COM handlers, not static verbs, so the UI
+ * cannot point at a registry key for those rows. Let each handler build its
+ * own menu: matching verb/text back to the merged menu tells the UI which
+ * handler owns a row, and therefore which handler to block.
+ *
+ * This pass is kept separate from menu_dump() and writes incrementally, with a
+ * "P|<clsid>" marker before each handler, because a third-party handler can
+ * take the process down. The caller re-runs it with the culprit in skip[] and
+ * keeps everything collected before the crash. */
+BOOL handler_dump(const WCHAR *path, const WCHAR *outfile,
+                  const WCHAR *const *skip, UINT skip_n)
+{
+    PIDLIST_ABSOLUTE pidl = NULL;
+    IShellFolder *parent = NULL;
+    PCUITEMID_CHILD child = NULL;
+    IDataObject *pdt = NULL;
+    EntryList ents;
+    Scope sc;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    BOOL ok = FALSE;
+    UINT i, s;
+    WCHAR clean[MAX_PATH];
+
+    if (!path || !*path || !outfile) return FALSE;
+    clean_path(path, clean, MAX_PATH);
+
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+        return FALSE;
+
+    if (FAILED(SHParseDisplayName(clean, NULL, &pidl, 0, NULL))) goto done;
+    if (FAILED(SHBindToParent(pidl, &IID_IShellFolder, (void **)&parent, &child)))
+        goto done;
+    if (!child) goto done;
+
+    if (FAILED(parent->lpVtbl->GetUIObjectOf(parent, NULL, 1, &child,
+                                             &IID_IDataObject, NULL, (void **)&pdt)))
+        pdt = NULL;
+
+    memset(&sc, 0, sizeof(sc));
+    sc.id = SCOPE_TARGET;
+    wcpy(sc.param, SCOPE_PARAM, clean);
+    el_init(&ents);
+    scan_scope(&ents, &sc);
+
+    h = CreateFileW(outfile, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { el_free(&ents); goto done; }
+    put16h(h, L"\uFEFF");
+
+    for (i = 0; i < ents.n; i++) {
+        Entry *e = ents.v[i];
+        CLSID clsid;
+        IContextMenu *cm = NULL;
+        IShellExtInit *init = NULL;
+        HMENU hm;
+        WCHAR line[800];
+        int k, n;
+
+        if (e->kind != KIND_SHELLEX || !e->clsid[0]) continue;
+        if (FAILED(CLSIDFromString(e->clsid, &clsid))) continue;
+
+        for (s = 0; s < skip_n; s++)
+            if (skip[s] && wequal_i(skip[s], e->clsid)) break;
+        if (s < skip_n) continue;
+
+        /* marker first, so a crash here still names the culprit */
+        wfmt(line, 800, L"P|%s\r\n", e->clsid);
+        put16h(h, line);
+
+        hm = CreatePopupMenu();
+        if (!hm) continue;
+
+        if (SUCCEEDED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER,
+                                       &IID_IContextMenu, (void **)&cm))) {
+            if (SUCCEEDED(cm->lpVtbl->QueryInterface(cm, &IID_IShellExtInit,
+                                                     (void **)&init)) && init) {
+                HKEY hk = NULL;
+                RegOpenKeyExW(HKEY_CLASSES_ROOT, e->owner, 0, KEY_READ, &hk);
+                init->lpVtbl->Initialize(init, NULL, pdt, hk);
+                if (hk) RegCloseKey(hk);
+                init->lpVtbl->Release(init);
+            }
+            cm->lpVtbl->QueryContextMenu(cm, hm, 0, 1, 0x7FFF, CMF_NORMAL);
+            n = GetMenuItemCount(hm);
+            for (k = 0; k < n; k++) {
+                WCHAR text[240], verb[96];
+                read_item(cm, hm, k, text, 240, verb, 96);
+                if (!text[0] && !verb[0]) continue;
+                wfmt(line, 800, L"H|%s|%s|%s\r\n", e->clsid, verb, text);
+                put16h(h, line);
+            }
+            cm->lpVtbl->Release(cm);
+        }
+        DestroyMenu(hm);
+    }
+
+    ok = TRUE;
+    el_free(&ents);
+
+done:
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (pdt) pdt->lpVtbl->Release(pdt);
+    if (parent) parent->lpVtbl->Release(parent);
+    if (pidl) CoTaskMemFree(pidl);
+    CoUninitialize();
+    return ok;
+}
+
+/* ------------------------------------------------------------- menu build */
+
+static const WCHAR *g_stage = L"";
+
+const WCHAR *menu_last_error(void)
+{
+    return g_stage;
+}
+
+BOOL menu_dump(const WCHAR *path, const WCHAR *outfile)
+{
+    PIDLIST_ABSOLUTE pidl = NULL;
+    IShellFolder *parent = NULL;
+    PCUITEMID_CHILD child = NULL;
+    IContextMenu *cm = NULL;
+    HMENU hmenu = NULL;
+    Buf b;
+    BOOL ok = FALSE;
+    int n, i;
+    WCHAR clean[MAX_PATH];
+
+    if (!path || !*path || !outfile) return FALSE;
+    clean_path(path, clean, MAX_PATH);
+
+    g_stage = L"com-init";
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+        return FALSE;
+
+    g_stage = L"parse-display-name";
+    if (FAILED(SHParseDisplayName(clean, NULL, &pidl, 0, NULL))) goto done;
+    g_stage = L"bind-to-parent";
+    if (FAILED(SHBindToParent(pidl, &IID_IShellFolder, (void **)&parent, &child)))
+        goto done;
+    if (!child) { g_stage = L"no-child-pidl"; goto done; }
+    g_stage = L"get-ui-object";
+    if (FAILED(parent->lpVtbl->GetUIObjectOf(parent, NULL, 1, &child,
+                                             &IID_IContextMenu, NULL, (void **)&cm)))
+        goto done;
+
+    g_stage = L"create-popup";
+    hmenu = CreatePopupMenu();
+    if (!hmenu) goto done;
+
+    /* Same flags Explorer uses for a normal (non-Shift) menu: CMF_CANRENAME is
+     * what makes the "rename" verb show up, CMF_EXPLORE tells handlers they are
+     * being hosted by a shell view. */
+    g_stage = L"query-context-menu";
+    if (FAILED(cm->lpVtbl->QueryContextMenu(cm, hmenu, 0, 1, 0x7FFF,
+                                            CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)))
+        goto done;
+
+    buf_init(&b);
+    buf_add(&b, "\xFF\xFE", 2);                       /* UTF-16LE BOM */
+    {
+        WCHAR head[700];
+        wfmt(head, 700, L"# target: %s\r\n", clean);
+        put16(&b, head);
+    }
+
+    n = GetMenuItemCount(hmenu);
+    for (i = 0; i < n; i++) {
+        MENUITEMINFOW mii;
+        WCHAR raw[300], text[240], accel[64], verb[96], line[800];
+        UINT flags = 0;
+
+        memset(&mii, 0, sizeof(mii));
+        raw[0] = 0;
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU |
+                    MIIM_STRING | MIIM_BITMAP;
+        mii.dwTypeData = raw;
+        mii.cch = 300;
+        if (!GetMenuItemInfoW(hmenu, (UINT)i, TRUE, &mii)) continue;
+
+        if (mii.fType & MFT_SEPARATOR) {
+            put16(&b, L"S\r\n");
+            continue;
+        }
+
+        text[0] = accel[0] = verb[0] = 0;
+        split_label(raw, text, 240, accel, 64);
+        scrub(text);
+        scrub(accel);
+
+        if (mii.fState & (MFS_DISABLED | MFS_GRAYED)) flags |= MR_DISABLED;
+        if (mii.hSubMenu) flags |= MR_SUBMENU;
+        if (mii.fState & MFS_DEFAULT) flags |= MR_DEFAULT;
+
+        /* GCS_VERBW gives the canonical verb name; that is what lets the UI
+         * map a menu row back to the registry key that produced it. */
+        if (mii.wID) {
+            if (cm->lpVtbl->GetCommandString(cm, (UINT_PTR)(mii.wID - 1), GCS_VERBW,
+                                             NULL, (LPSTR)verb, 96) != S_OK)
+                verb[0] = 0;
+            else
+                scrub(verb);
+        }
+
+        wfmt(line, 800, L"I|%u|%s|%s|%s\r\n", (unsigned)flags, text, accel, verb);
+        put16(&b, line);
+    }
+
+    g_stage = L"save";
+    ok = buf_save(&b, outfile);
+    buf_free(&b);
+
+done:
+    if (hmenu) DestroyMenu(hmenu);
+    if (cm)    cm->lpVtbl->Release(cm);
+    if (parent) parent->lpVtbl->Release(parent);
+    if (pidl)  CoTaskMemFree(pidl);
+    CoUninitialize();
+    return ok;
+}
+
+/* ---------------------------------------------------------------- reading */
+
+/* Read a file as UTF-16LE. Caller frees. */
+static WCHAR *read_all16(const WCHAR *outfile, DWORD *units)
+{
+    HANDLE h;
+    DWORD size, got = 0;
+    WCHAR *buf;
+
+    *units = 0;
+    h = CreateFileW(outfile, GENERIC_READ, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+
+    size = GetFileSize(h, NULL);
+    if (size < 4 || size == INVALID_FILE_SIZE) { CloseHandle(h); return NULL; }
+
+    buf = (WCHAR *)xalloc(size + 4);
+    if (!ReadFile(h, buf, size, &got, NULL)) { CloseHandle(h); xfree(buf); return NULL; }
+    CloseHandle(h);
+    buf[got / sizeof(WCHAR)] = 0;
+    *units = got / sizeof(WCHAR);
+    return buf;
+}
+
+/* Next line of *pp, or NULL at the end. */
+static WCHAR *next_line(WCHAR **pp)
+{
+    WCHAR *p = *pp, *eol = p;
+
+    while (*eol && *eol != L'\r' && *eol != L'\n') eol++;
+    if (eol == p) { *pp = *eol ? eol + 1 : eol; return NULL; }
+    if (*eol) { *eol = 0; *pp = eol + 1; if (**pp == L'\n') (*pp)++; }
+    else *pp = eol;
+    return p;
+}
+
+/* Copy the next '|'-delimited field out of *pp, advancing past the separator. */
+static BOOL next_field(const WCHAR **pp, WCHAR *out, size_t cap)
+{
+    const WCHAR *p = *pp;
+    size_t i = 0;
+
+    while (*p && *p != L'|') {
+        if (i + 1 < cap) out[i++] = *p;
+        p++;
+    }
+    if (out) out[i] = 0;
+    if (*p == L'|') p++;
+    *pp = p;
+    return TRUE;
+}
+
+static UINT parse_u(const WCHAR *s)
+{
+    UINT v = 0;
+    while (*s >= L'0' && *s <= L'9') { v = v * 10u + (UINT)(*s - L'0'); s++; }
+    return v;
+}
+
+BOOL menu_load_handlers(const WCHAR *outfile, MenuHandlerItem **items, UINT *count,
+                        WCHAR *marker, size_t marker_cap)
+{
+    DWORD units = 0;
+    WCHAR *buf, *p, *line;
+    MenuHandlerItem *arr = NULL;
+    UINT n = 0, cap = 0;
+
+    *items = NULL;
+    *count = 0;
+    if (marker && marker_cap) marker[0] = 0;
+
+    buf = read_all16(outfile, &units);
+    if (!buf) return FALSE;
+
+    p = buf;
+    if (p[0] == 0xFEFF) p++;
+
+    while ((line = next_line(&p)) != NULL) {
+        const WCHAR *q;
+
+        if (line[0] == L'P' && line[1] == L'|') {
+            if (marker && marker_cap) wcpy(marker, marker_cap, line + 2);
+        } else if (line[0] == L'H' && line[1] == L'|') {
+            q = line + 2;
+            if (n == cap) { cap = cap ? cap * 2 : 64;
+                            arr = (MenuHandlerItem *)xrealloc(arr,
+                                   cap * sizeof(MenuHandlerItem)); }
+            memset(&arr[n], 0, sizeof(arr[n]));
+            next_field(&q, arr[n].clsid, 48);
+            next_field(&q, arr[n].verb, 80);
+            next_field(&q, arr[n].text, 200);
+            n++;
+        }
+    }
+
+    xfree(buf);
+    *items = arr;
+    *count = n;
+    return TRUE;
+}
+
+BOOL menu_load(const WCHAR *outfile, MenuRow **rows, UINT *count,
+               MenuHandlerItem **items, UINT *item_count)
+{
+    DWORD units = 0;
+    WCHAR *buf, *p, *line;
+    MenuRow *arr = NULL;
+    MenuHandlerItem *harr = NULL;
+    UINT n = 0, cap = 0, hn = 0, hcap = 0;
+
+    *rows = NULL;
+    *count = 0;
+    if (items) { *items = NULL; *item_count = 0; }
+
+    buf = read_all16(outfile, &units);
+    if (!buf) return FALSE;
+
+    p = buf;
+    if (p[0] == 0xFEFF) p++;                       /* skip BOM */
+
+    while ((line = next_line(&p)) != NULL) {
+        if (line[0] == L'S' && line[1] == 0) {
+            if (n == cap) { cap = cap ? cap * 2 : 64;
+                            arr = (MenuRow *)xrealloc(arr, cap * sizeof(MenuRow)); }
+            memset(&arr[n], 0, sizeof(arr[n]));
+            arr[n].flags = MR_SEP;
+            arr[n].entry = -1;
+            n++;
+        } else if (line[0] == L'I' && line[1] == L'|') {
+            const WCHAR *q = line + 2;
+            WCHAR tmp[64];
+            if (n == cap) { cap = cap ? cap * 2 : 64;
+                            arr = (MenuRow *)xrealloc(arr, cap * sizeof(MenuRow)); }
+            memset(&arr[n], 0, sizeof(arr[n]));
+            next_field(&q, tmp, 64);
+            arr[n].flags = parse_u(tmp);
+            next_field(&q, arr[n].text, 200);
+            next_field(&q, arr[n].accel, 48);
+            next_field(&q, arr[n].verb, 80);
+            arr[n].entry = -1;
+            n++;
+        } else if (items && line[0] == L'H' && line[1] == L'|') {
+            const WCHAR *q = line + 2;
+            if (hn == hcap) { hcap = hcap ? hcap * 2 : 64;
+                              harr = (MenuHandlerItem *)xrealloc(harr,
+                                     hcap * sizeof(MenuHandlerItem)); }
+            memset(&harr[hn], 0, sizeof(harr[hn]));
+            next_field(&q, harr[hn].clsid, 48);
+            next_field(&q, harr[hn].verb, 80);
+            next_field(&q, harr[hn].text, 200);
+            hn++;
+        }
+    }
+
+    xfree(buf);
+    *rows = arr;
+    *count = n;
+    if (items) { *items = harr; *item_count = hn; }
+    else xfree(harr);
+    return TRUE;
+}

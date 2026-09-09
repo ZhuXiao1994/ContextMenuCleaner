@@ -9,6 +9,7 @@
 #include "scan.h"
 #include "act.h"
 #include "osver.h"
+#include "menu.h"
 
 int ui_run(HINSTANCE inst, int show);
 
@@ -382,6 +383,69 @@ static int run_selftest(const WCHAR *outfile)
         reg_del_key(HIVE_HKCU, L"Directory\\shell\\RkmDirSelfTest");
     }
 
+    /* --- live menu: the shell itself must stop showing a disabled verb --- */
+    {
+        WCHAR tmpdir[MAX_PATH], file[MAX_PATH], dump1[MAX_PATH], dump2[MAX_PATH];
+        MenuRow *rows = NULL;
+        UINT n = 0, i;
+        BOOL before = FALSE, after = FALSE;
+        Scope tsc;
+        HANDLE hf;
+
+        GetTempPathW(MAX_PATH, tmpdir);   /* ends with a backslash */
+        wfmt(file, MAX_PATH, L"%srkm-menutest.rkmselftest", tmpdir);
+        wfmt(dump1, MAX_PATH, L"%srkm-menu-selftest1.txt", tmpdir);
+        wfmt(dump2, MAX_PATH, L"%srkm-menu-selftest2.txt", tmpdir);
+
+        reg_del_key(HIVE_HKCU, L".rkmselftest");
+        reg_del_key(HIVE_HKCU, L"RkmSelfTest.ProgID");
+        reg_set_str(HIVE_HKCU, L"RkmSelfTest.ProgID\\shell\\RkmMenuVerb", NULL,
+                    L"菜单项测试");
+        reg_set_str(HIVE_HKCU, L"RkmSelfTest.ProgID\\shell\\RkmMenuVerb\\command", NULL,
+                    L"cmd.exe /c echo hi");
+        reg_set_str(HIVE_HKCU, L".rkmselftest", NULL, L"RkmSelfTest.ProgID");
+
+        hf = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+
+        CHECK(menu_dump(file, dump1), L"menu_dump asks the shell for the real menu");
+        if (menu_load(dump1, &rows, &n, NULL, NULL)) {
+            for (i = 0; i < n; i++)
+                if (wequal_i(rows[i].text, L"菜单项测试")) before = TRUE;
+            xfree(rows); rows = NULL;
+        }
+        CHECK(before, L"the real menu shows our verb's display text");
+        if (!before) {
+            wfmt(line, 900, L"INFO  menu_dump stage: %s\r\n", menu_last_error());
+            buf_addw(&b, line);
+        }
+
+        memset(&tsc, 0, sizeof(tsc));
+        tsc.id = SCOPE_TARGET;
+        wcpy(tsc.param, SCOPE_PARAM, file);
+        scan_scope(&list, &tsc);
+        e = el_find(&list, KIND_VERB, L"RkmSelfTest.ProgID", L"RkmMenuVerb");
+        CHECK(e != NULL, L"scan locates the verb that produced that menu row");
+        if (e) CHECK(act_disable(e, err, 512), L"disable it");
+
+        CHECK(menu_dump(file, dump2), L"menu_dump rebuilds after the change");
+        n = 0;
+        if (menu_load(dump2, &rows, &n, NULL, NULL)) {
+            for (i = 0; i < n; i++)
+                if (wequal_i(rows[i].text, L"菜单项测试")) after = TRUE;
+            xfree(rows); rows = NULL;
+        }
+        CHECK(!after, L"the disabled verb is gone from the real menu");
+        CHECK(n > 5, L"the rebuilt menu still contains the shell's own items");
+
+        DeleteFileW(dump1);
+        DeleteFileW(dump2);
+        DeleteFileW(file);
+        reg_del_key(HIVE_HKCU, L".rkmselftest");
+        reg_del_key(HIVE_HKCU, L"RkmSelfTest.ProgID");
+    }
+
 cleanup:
     reg_del_key(HIVE_HKCU, L"*\\shell\\RkmSelfTest");
     act_notify_shell();
@@ -410,6 +474,25 @@ void wWinMainCRTStartup(void)
 
     if (argc >= 3 && wequal_i(argv[1], L"--selftest")) {
         int rc = run_selftest(argv[2]);
+        if (argv) LocalFree(argv);
+        ExitProcess((UINT)rc);
+    }
+
+    /* Worker mode: build the real context menu for one path. Runs in its own
+     * process because populating a menu loads every registered shell
+     * extension, and a broken handler must not be able to kill the GUI. */
+    if (argc >= 4 && wequal_i(argv[1], L"--menudump")) {
+        int rc = menu_dump(argv[3], argv[2]) ? 0 : 1;
+        if (argv) LocalFree(argv);
+        ExitProcess((UINT)rc);
+    }
+
+    /* Worker mode: which handler owns which menu item. Separate pass, because
+     * a third-party handler can crash; the caller retries past the culprit. */
+    if (argc >= 4 && wequal_i(argv[1], L"--handlerdump")) {
+        int rc = handler_dump(argv[3], argv[2],
+                              (const WCHAR *const *)(argv + 4),
+                              (UINT)(argc - 4)) ? 0 : 1;
         if (argv) LocalFree(argv);
         ExitProcess((UINT)rc);
     }

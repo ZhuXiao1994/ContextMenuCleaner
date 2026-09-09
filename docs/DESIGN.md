@@ -180,7 +180,35 @@ HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer3
 
 实测：`.txt` 文件合并出 51 项、`C:\Windows` 文件夹 53 项、某个 `.exe` 46 项。
 
-### 3.2 Win11 与 Win11 之前的分代处理
+### 3.2 模拟菜单：为什么必须问系统，而不是读注册表
+
+读注册表只能回答「什么被注册了」，回答不了「我右键这个文件时到底看到什么」。两者的差距在本机实测很大：一个 `.exe` 的注册表扫描得到 46 条，真实菜单有 44 行，而其中**只有 6 行的名字**能直接对上注册表里的静态动词——其余全是 COM 处理器在运行时生成的项（360 压缩、WPS、夸克、共享、复制文件地址……）。
+
+所以模拟菜单走的是和资源管理器一样的路：
+
+```
+SHParseDisplayName(path) → SHBindToParent → IShellFolder::GetUIObjectOf(IID_IContextMenu)
+        → CreatePopupMenu() → IContextMenu::QueryContextMenu(hmenu, 0, 1, 0x7FFF,
+                                    CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)
+        → GetMenuItemInfoW() 逐项取 文本 / 状态 / 子菜单 / ID
+        → GetCommandString(id, GCS_VERBW) 取规范动词名
+```
+
+拿到的就是**真实菜单本身**：同样的名称、顺序、分隔线、快捷键、子菜单。`CMF_CANRENAME` 决定「重命名」出不出现，`CMF_EXPLORE` 告诉处理器它被资源管理器宿主着。
+
+**菜单项 → 注册表项的对应**靠两把钥匙：
+
+1. `GCS_VERBW` 返回的规范动词名，直接等于注册表里的动词键名（`open`、`runas`、`Notepad--`）——静态动词 100% 精确。
+2. 显示文本回退匹配。
+
+**COM 处理器贡献的项**没有独立的注册表键，于是再跑一趟「逐个处理器建菜单」：对每个已注册的 `shellex\ContextMenuHandlers` CLSID 单独 `CoCreateInstance` + `IShellExtInit::Initialize` + `QueryContextMenu`，记录它产出的 (动词, 文本)，再按这两者回填到合并菜单的行上。本机实测：44 行里有 27 行因此变得可操作。
+
+**隔离与容错**：搭菜单意味着把机器上所有已注册的 shell 扩展加载进进程。实测确实有一个第三方扩展会直接崩（`0xC0000005`）。所以：
+
+- 菜单读取跑在**子进程**里（`--menudump` / `--handlerdump`），崩了也不影响主界面；
+- 处理器归属那一趟**边跑边写盘**，每个处理器前先写一行 `P|<clsid>`；子进程崩溃后，主界面读出最后那个标记，把它加进跳过列表重跑，最多重试 3 次——代价只是那一个处理器自己的行丢了归属。
+
+### 3.3 Win11 与 Win11 之前的分代处理
 
 读 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\CurrentBuildNumber`，`build >= 22000` 即 Windows 11。两代系统**动作完全一样**（都只写 HKCU），差别在「改完之后在菜单的哪一层看到结果」，所以只在**展示与开关**上分代：
 
@@ -198,7 +226,7 @@ HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer3
 
 ## 4. 体积策略
 
-目标是 **30KB 以内**（实测 2.5KB 的 MessageBox 程序已验证工具链可行）；加了文件选择框和分代处理之后实测 **56KB**，仍比任何一个 Electron/Qt 同类工具小两个数量级。
+目标是 **30KB 以内**（实测 2.5KB 的 MessageBox 程序已验证工具链可行）；加了文件选择框、分代处理和真实菜单读取之后实测 **71KB**，仍比任何一个 Electron/Qt 同类工具小两个数量级。
 
 | 手段 | 效果 |
 | --- | --- |
@@ -226,6 +254,7 @@ HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer3
 | M4 | 动作层：禁用/启用/屏蔽/删除 + 日志 + 备份 + 撤销 |
 | M5 | Win11 经典菜单开关、重启资源管理器、状态栏统计 |
 | M6 | 指向真实文件/文件夹（系统选择框 + 拖拽）、合并来源展示、Win11/旧系统分代处理 |
-| M7 | 打磨：排序、颜色、快捷键、图标、错误提示 |
+| M7 | **模拟菜单**：让系统搭出真实菜单，并把它和注册表项/COM 处理器对应起来 |
+| M8 | 打磨：排序、颜色、快捷键、图标、错误提示 |
 
 `--dump` 是刻意设计的：GUI 程序不方便自动化测试，命令行模式让注册表扫描逻辑可以被脚本验证。

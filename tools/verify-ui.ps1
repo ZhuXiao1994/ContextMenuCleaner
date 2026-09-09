@@ -33,6 +33,7 @@ public class Probe {
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", EntryPoint="GetDlgCtrlID")] static extern int GetId(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
@@ -84,6 +85,10 @@ public class Probe {
     // Click a button by control id (WM_COMMAND), without blocking on the app.
     public static void ClickButton(IntPtr h, int id) { PostMessage(h, 0x0111, (IntPtr)id, IntPtr.Zero); }
 
+    public const int GWL_STYLE = -16;
+    public const int LVS_NOCOLUMNHEADER = 0x4000;
+    public static int Style(IntPtr h) { return GetWindowLong(h, GWL_STYLE); }
+
     // Find the app's modal common dialog (#32770) - that is the file picker.
     public static IntPtr FindDialog(uint want) {
         IntPtr found = IntPtr.Zero;
@@ -128,7 +133,7 @@ $classes = $kids | ForEach-Object { $_.Cls }
 Check ($classes -contains 'SysTreeView32') 'scope TreeView exists'
 Check ($classes -contains 'SysListView32') 'entry ListView exists'
 Check ($classes -contains 'Edit')          'Edit controls exist (search + detail)'
-Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 10) '10 action buttons exist'
+Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 11) '11 action buttons exist'
 Check ($classes -contains 'Static')        'status/static labels exist'
 
 $tree = ($kids | Where-Object { $_.Cls -eq 'SysTreeView32' } | Select-Object -First 1).H
@@ -137,6 +142,7 @@ $edits = $kids | Where-Object { $_.Cls -eq 'Edit' }
 $search = ($edits | Where-Object { $_.Id -eq 1004 } | Select-Object -First 1).H
 $detail = ($edits | Where-Object { $_.Id -eq 1003 } | Select-Object -First 1).H
 $targetlabel = ($kids | Where-Object { $_.Id -eq 1007 } | Select-Object -First 1).H
+$statuslabel = ($kids | Where-Object { $_.Id -eq 1005 } | Select-Object -First 1).H
 
 $treeCount = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
 $listCount = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
@@ -150,13 +156,14 @@ $btns = $kids | Where-Object { $_.Cls -eq 'Button' } | Sort-Object Id
 $labels = ($btns | ForEach-Object { $_.Text }) -join ','
 Write-Host "buttons: $labels"
 Check ($labels -match '选择文件' -and $labels -match '选择文件夹') 'file/folder pick buttons present'
+Check ($labels -match '视图') 'view toggle button present'
 Check ($labels -match '刷新') 'refresh button labelled'
 Check ($labels -match '禁用' -and $labels -match '启用') 'disable/enable buttons labelled'
 Check ($labels -match '经典菜单') 'win11 classic-menu button present'
 
 # the classic-menu button must only be live on Windows 11 (build >= 22000)
 $build = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
-$classic = $btns | Where-Object { $_.Id -eq 1109 } | Select-Object -First 1   # IDC_BTN_BASE + BTN_CLASSIC
+$classic = $btns | Where-Object { $_.Id -eq 1110 } | Select-Object -First 1   # IDC_BTN_BASE + BTN_CLASSIC
 $wantEnabled = $build -ge 22000
 Write-Host "windows build: $build  classic button enabled: $([Probe]::Enabled($classic.H))"
 Check ([Probe]::Enabled($classic.H) -eq $wantEnabled) 'classic-menu button gated on the OS generation'
@@ -176,20 +183,37 @@ Check ($restored -eq $listCount) 'clearing the filter restores all rows'
 
 # ---- target mode: push a real file, then a real folder ------------------
 [Probe]::SendTarget($main, (Resolve-Path $Exe).Path)
-Start-Sleep -Milliseconds 2500
+Start-Sleep -Milliseconds 5000
 $fileRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 $tlabel = [Probe]::Text($targetlabel)
 $dtxt = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+$stat = [Probe]::Text($statuslabel)
 Write-Host "file target rows: $fileRows"
 Write-Host "target label: $($tlabel.Substring(0, [Math]::Min(140, $tlabel.Length)))"
+Write-Host "status: $($stat.Substring(0, [Math]::Min(140, $stat.Length)))"
 Check ($fileRows -gt 0) 'file target populates the list'
 Check ($tlabel -match 'RightKeyManager\.exe') 'target label shows the picked file'
 Check ($tlabel -match '文件') 'target label reports the item kind'
-Check ($dtxt -match '合并的注册表来源') 'detail pane explains the merged registry sources'
-Check ($dtxt -match '目标：') 'detail summary shows the target'
+Check ($dtxt -match '模拟菜单：') 'mock menu view is the default for a target'
+Check ($stat -match '模拟菜单') 'status bar reports the mock menu'
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'mock menu hides the column header'
+
+# switch to the registry detail view and back
+[Probe]::ClickButton($main, 1102)      # IDC_BTN_BASE + BTN_VIEW
+Start-Sleep -Milliseconds 2000
+$techRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+$dtxt2 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+Write-Host "registry view rows: $techRows"
+Check ($techRows -gt 0) 'registry view lists entries'
+Check ($dtxt2 -match '合并的注册表来源') 'registry view explains the merged sources'
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) 'registry view shows column headers'
+
+[Probe]::ClickButton($main, 1102)
+Start-Sleep -Milliseconds 9000
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'toggling back returns to the mock menu'
 
 [Probe]::SendTarget($main, $env:WINDIR)
-Start-Sleep -Milliseconds 2500
+Start-Sleep -Milliseconds 5000
 $dirRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 $tlabel2 = [Probe]::Text($targetlabel)
 Write-Host "folder target rows: $dirRows"
@@ -220,11 +244,11 @@ public class Click {
 }
 '@
 [Click]::Row($list, 40, 34)
-Start-Sleep -Milliseconds 900
+Start-Sleep -Milliseconds 1200
 Check ([Click]::IsWindow($list)) 'app survived the click (no crash)'
 $dtxt = ([Probe]::Text($detail) -replace "`r`n", ' | ')
 Write-Host "detail pane: $($dtxt.Substring(0, [Math]::Min(200, $dtxt.Length)))"
-Check ($dtxt -match '路径:') 'detail pane shows the registry path on selection'
+Check ($dtxt -match '路径:|菜单项:') 'detail pane describes the selected row'
 
 # lazy loading: expanding the "文件类型" node must enumerate extensions on demand.
 # Expand every root - only the extension node has a large child list, so this
