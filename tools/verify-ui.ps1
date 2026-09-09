@@ -29,6 +29,9 @@ public class Probe {
     static extern IntPtr SendMessageBuf(IntPtr h, int msg, IntPtr wp, StringBuilder lp);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", EntryPoint="GetDlgCtrlID")] static extern int GetId(IntPtr h);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -77,6 +80,27 @@ public class Probe {
         SendMessageCD(h, WM_COPYDATA, IntPtr.Zero, ref cd);
         Marshal.FreeHGlobal(p);
     }
+
+    // Click a button by control id (WM_COMMAND), without blocking on the app.
+    public static void ClickButton(IntPtr h, int id) { PostMessage(h, 0x0111, (IntPtr)id, IntPtr.Zero); }
+
+    // Find the app's modal common dialog (#32770) - that is the file picker.
+    public static IntPtr FindDialog(uint want) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr p) {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            if (pid == want) {
+                var c = new StringBuilder(64); GetClassName(h, c, 64);
+                if (c.ToString() == "#32770") { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static string Title(IntPtr h) {
+        var t = new StringBuilder(256); GetWindowText(h, t, 256); return t.ToString();
+    }
+    public static void CloseWindow(IntPtr h) { PostMessage(h, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero); }
 }
 '@
 
@@ -221,6 +245,20 @@ Start-Sleep -Milliseconds 3000
 $after = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
 Write-Host "tree items before/after expanding every root: $before -> $after"
 Check ($after -gt $before + 5) 'lazy extension list loads on expand'
+
+# ---- the file picker must really open (hand-written COM vtable path) ----
+# This is the last check on purpose: the dialog is modal, so it has to be closed
+# before anything else could run.
+[Probe]::ClickButton($main, 1100)      # IDC_BTN_BASE + BTN_PICKFILE
+Start-Sleep -Seconds 4
+$dlg = [Probe]::FindDialog($proc.Id)
+$dtitle = if ($dlg -ne [IntPtr]::Zero) { [Probe]::Title($dlg) } else { '' }
+Write-Host "picker dialog: $dlg  title: $dtitle"
+Check ($dlg -ne [IntPtr]::Zero) 'file picker dialog opens'
+Check ($dtitle -match '选择文件') 'picker dialog carries the right title'
+if ($dlg -ne [IntPtr]::Zero) { [Probe]::CloseWindow($dlg); Start-Sleep -Seconds 2 }
+$proc.Refresh()
+Check (-not $proc.HasExited) 'app survives the picker'
 
 $proc.Kill()
 Write-Host ""
