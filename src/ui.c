@@ -60,6 +60,7 @@ static MenuHandlerItem *g_hitems; /* which handler owns which menu item */
 static UINT      g_hitems_n;
 static WCHAR     g_hitems_for[SCOPE_PARAM];   /* target the table belongs to */
 static BOOL      g_view_menu;     /* TRUE = mock menu, FALSE = registry list */
+static int       g_menu_w;        /* width of the mock menu column, in pixels */
 
 static Scope   **g_nodes;
 static UINT      g_nodes_n, g_nodes_cap;
@@ -195,9 +196,24 @@ static BOOL disp_matches(UINT i)
 static void rebuild_visible(void)
 {
     UINT i, n = disp_count();
+    int folded_below = -1;      /* rows deeper than this are inside a closed submenu */
 
     g_vis_n = 0;
     for (i = 0; i < n; i++) {
+        if (g_view_menu) {
+            MenuRow *r = &g_rows[i];
+
+            /* A filter is an explicit "show me everything that matches", so it
+             * overrides a folded submenu. */
+            if (!g_filter[0]) {
+                if (folded_below >= 0) {
+                    if ((int)r->depth > folded_below) continue;
+                    folded_below = -1;
+                }
+                if ((r->flags & MR_COLLAPSED) && (r->flags & MR_SUBMENU))
+                    folded_below = (int)r->depth;
+            }
+        }
         if (!disp_matches(i)) continue;
         if (g_vis_n == g_vis_cap) {
             g_vis_cap = g_vis_cap ? g_vis_cap * 2 : 256;
@@ -225,25 +241,36 @@ static MenuRow *menurow_at_row(int row)
 /* --------------------------------------------------- menu row painting */
 
 /* Painted by hand so the list reads like the real popup menu: separators as
- * lines, the accelerator right-aligned, a chevron for submenus. */
+ * lines, the accelerator right-aligned, a chevron for submenus, and the
+ * contents of an open submenu indented underneath its parent. */
 static void draw_menu_row(LPNMLVCUSTOMDRAW cd)
 {
     UINT row = (UINT)cd->nmcd.dwItemSpec;
     MenuRow *r = menurow_at_row((int)row);
     HDC dc = cd->nmcd.hdc;
-    RECT rc;
+    RECT rc, mr;
     BOOL sel;
+    int mright;
 
     if (!r) return;
     if (!ListView_GetItemRect(g_list, (int)row, &rc, LVIR_BOUNDS)) return;
+
+    /* A context menu is a fixed-width popup, not a full-width table, so the
+     * painted menu column is deliberately narrower than the control. */
+    mright = rc.left + (g_menu_w > 0 ? g_menu_w : (rc.right - rc.left));
+    if (mright > rc.right) mright = rc.right;
+    mr = rc;
+    mr.right = mright;
+
+    FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
 
     if (r->flags & MR_SEP) {
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(214, 214, 214));
         if (pen) {
             HGDIOBJ old = SelectObject(dc, pen);
             int y = (rc.top + rc.bottom) / 2;
-            MoveToEx(dc, rc.left + 6, y, NULL);
-            LineTo(dc, rc.right - 6, y);
+            MoveToEx(dc, mr.left + 6, y, NULL);
+            LineTo(dc, mr.right - 6, y);
             SelectObject(dc, old);
             DeleteObject(pen);
         }
@@ -253,39 +280,50 @@ static void draw_menu_row(LPNMLVCUSTOMDRAW cd)
     sel = (SendMessageW(g_list, LVM_GETITEMSTATE, (WPARAM)row, LVIS_SELECTED)
            & LVIS_SELECTED) != 0;
     if (sel) {
-        FillRect(dc, &rc, GetSysColorBrush(COLOR_HIGHLIGHT));
+        FillRect(dc, &mr, GetSysColorBrush(COLOR_HIGHLIGHT));
         SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
     } else {
-        FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
         SetTextColor(dc, (r->flags & MR_DISABLED) ? RGB(150, 150, 150)
                                                   : GetSysColor(COLOR_WINDOWTEXT));
     }
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g_font);
 
-    rc.left += 14;
-    rc.right -= 10;
+    mr.left += 14 + (int)r->depth * 16;
+    mr.right -= 10;
 
     if (r->flags & MR_SUBMENU) {
-        RECT a = rc;
+        RECT a = mr;
         a.left = a.right - 14;
-        DrawTextW(dc, L"\u25B8", -1, &a,
+        DrawTextW(dc, (r->flags & MR_COLLAPSED) ? L"\u25B8" : L"\u25BE", -1, &a,
                   DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        rc.right -= 20;
+        mr.right -= 20;
     }
     if (r->accel[0]) {
         SIZE sz;
         RECT a;
         if (GetTextExtentPoint32W(dc, r->accel, (int)wlen(r->accel), &sz)) {
-            a = rc;
+            a = mr;
             a.left = a.right - sz.cx - 4;
             DrawTextW(dc, r->accel, -1, &a,
                       DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            rc.right -= sz.cx + 20;
+            mr.right -= sz.cx + 20;
         }
     }
-    DrawTextW(dc, r->text, -1, &rc,
+    DrawTextW(dc, r->text, -1, &mr,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    /* the popup's right edge, so the empty area to the right reads as outside */
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(206, 206, 206));
+        if (pen) {
+            HGDIOBJ old = SelectObject(dc, pen);
+            MoveToEx(dc, mright - 1, rc.top, NULL);
+            LineTo(dc, mright - 1, rc.bottom);
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
+    }
 }
 
 /* Nothing selected while a target is loaded: explain where the rows come from. */
@@ -344,7 +382,36 @@ static void show_entry_detail(Entry *e)
     SetWindowTextW(g_detail, buf);
 }
 
-/* A row the shell produced that has no single registry key behind it. */
+/* A submenu child. It has no registry key of its own: whatever switches the
+ * submenu off is the parent row. */
+static void detail_child_row(const MenuRow *r)
+{
+    WCHAR buf[2200], parent[240];
+
+    parent[0] = 0;
+    if (r->parent >= 0 && (UINT)r->parent < g_rows_n)
+        wcpy(parent, 240, g_rows[r->parent].text);
+
+    wfmt(buf, 2200, L"菜单项: %s\r\n位置: 子菜单项 — 在「%s」里\r\n\r\n",
+         r->text, parent);
+
+    if (r->flags & MR_FROMFOLDER) {
+        wcat(buf, 2200,
+             L"这一项来自「发送到」文件夹里的快捷方式。\r\n"
+             L"资源管理器是在展开子菜单的那一刻才去读那个文件夹的，本程序照做，\r\n"
+             L"所以这里的名称和真实菜单一致。\r\n");
+    } else {
+        WCHAR t[700];
+        wfmt(t, 700,
+             L"子菜单项没有独立的注册表键，也没有独立的处理器。\r\n"
+             L"要关掉它，请选中上面那一项（「%s」）——那一项才是注册表 / 处理器里的条目。\r\n",
+             parent);
+        wcat(buf, 2200, t);
+    }
+
+    SetWindowTextW(g_detail, buf);
+}
+
 static void detail_unmapped(const MenuRow *r)
 {
     WCHAR buf[1600];
@@ -363,23 +430,41 @@ static void detail_unmapped(const MenuRow *r)
  * handler, not the row. */
 static void detail_handler_row(const MenuRow *r, Entry *h)
 {
-    WCHAR buf[2400], path[1200];
+    WCHAR buf[2600], path[1200], pos[400];
+
+    pos[0] = 0;
+    if (r->depth > 0) {
+        WCHAR parent[240];
+        parent[0] = 0;
+        if (r->parent >= 0 && (UINT)r->parent < g_rows_n)
+            wcpy(parent, 240, g_rows[r->parent].text);
+        wfmt(pos, 400, L"位置: 子菜单项 — 在「%s」里\r\n", parent);
+    }
 
     entry_fullpath(h, path, 1200);
-    wfmt(buf, 2400,
+    wfmt(buf, 2600,
          L"菜单项: %s\r\n"
+         L"%s"
          L"提供者: %s（COM 处理器）\r\n\r\n"
          L"这一项是处理器在运行时生成的，注册表里没有单独的键。\r\n"
          L"点「屏蔽」可以停用整个处理器：它贡献的所有菜单项都会消失，\r\n"
          L"而且随时可以用「撤销」恢复。\r\n\r\n"
          L"注册表路径: %s\r\n",
-         r->text, h->title[0] ? h->title : h->name, path);
+         r->text, pos, h->title[0] ? h->title : h->name, path);
+
     if (h->target[0]) {
         wcat(buf, 2400, L"文件: ");
         wcat(buf, 2400, h->target);
         wcat(buf, 2400, L"\r\n");
     }
     SetWindowTextW(g_detail, buf);
+}
+
+/* Indent used when the summary lists the menu as text. */
+static const WCHAR *indent_for(UINT depth)
+{
+    static const WCHAR *tabs[] = { L"", L"    ", L"        ", L"            " };
+    return depth < 4 ? tabs[depth] : tabs[3];
 }
 
 static void detail_menu_summary(void)
@@ -401,8 +486,9 @@ static void detail_menu_summary(void)
         wcat(buf, 2400, L"\r\n菜单内容：\r\n");
         for (i = 0; i < g_rows_n; i++) {
             if (g_rows[i].flags & MR_SEP) continue;
-            wfmt(line, 400, L"    %s%s\r\n", g_rows[i].text,
-                 g_rows[i].entry >= 0 ? L"" : L"   (系统项)");
+            wfmt(line, 400, L"    %s%s%s\r\n", indent_for(g_rows[i].depth),
+                 g_rows[i].text,
+                 (g_rows[i].entry >= 0 || g_rows[i].handler[0]) ? L"" : L"   (系统项)");
             wcat(buf, 2400, line);
         }
     }
@@ -423,6 +509,7 @@ static void update_detail(void)
             Entry *h = find_handler_entry(r->handler);
             if (h) { detail_handler_row(r, h); return; }
         }
+        if (r->depth > 0) { detail_child_row(r); return; }
         detail_unmapped(r);
         return;
     }
@@ -465,6 +552,28 @@ static void clear_list_selection(void)
     it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
     it.state = 0;
     SendMessageW(g_list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&it);
+}
+
+/* Clicking a submenu row folds or unfolds it, the way a tree does. */
+static void toggle_submenu(int row)
+{
+    MenuRow *r = menurow_at_row(row);
+    int sel;
+    MenuRow *selrow;
+
+    if (!r || !(r->flags & MR_SUBMENU)) return;
+
+    r->flags ^= MR_COLLAPSED;
+
+    /* The selection is a row *index*, so folding away the rows above it would
+     * silently point it at a different item. Drop it when that happens. */
+    sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+    selrow = menurow_at_row(sel);
+    rebuild_visible();
+    if (selrow && menurow_at_row(sel) != selrow) clear_list_selection();
+
+    update_detail();
+    update_buttons();
 }
 
 /* ------------------------------------------------------- live menu rows */
@@ -643,11 +752,24 @@ static BOOL load_menu_rows(void)
 
     load_handler_items();            /* separate, crash-tolerant pass */
 
+    /* Only top-level rows can be traced to a registry key or to a handler that
+     * added it to the merged menu: the attribution pass reads what each handler
+     * puts directly into the popup we hand it. */
     for (i = 0; i < g_rows_n; i++) {
         const WCHAR *h;
+
+        if (g_rows[i].depth > 0) continue;
         g_rows[i].entry = map_row(&g_rows[i]);
         h = handler_for_row(&g_rows[i]);
         if (h) wcpy(g_rows[i].handler, 48, h);
+    }
+
+    /* A submenu belongs to whatever produced its parent, so a child row can be
+     * switched off by blocking the same handler. */
+    for (i = 0; i < g_rows_n; i++) {
+        int p = g_rows[i].parent;
+        if (g_rows[i].depth > 0 && p >= 0 && (UINT)p < g_rows_n && !g_rows[i].handler[0])
+            wcpy(g_rows[i].handler, 48, g_rows[p].handler);
     }
     return TRUE;
 }
@@ -656,6 +778,42 @@ static BOOL load_menu_rows(void)
 
 static const int g_techw[COL_COUNT] = { 230, 90, 110, 90, 420 };
 static HIMAGELIST g_il;
+
+/* How wide does the menu really need to be? A context menu hugs its longest
+ * label; stretching it across the window makes it unreadable. */
+static int measure_menu_width(void)
+{
+    HDC dc;
+    HFONT old;
+    UINT i;
+    int w = 0;
+
+    if (!g_list || !g_rows_n) return 0;
+    dc = GetDC(g_list);
+    if (!dc) return 0;
+    old = SelectObject(dc, g_font);
+
+    for (i = 0; i < g_rows_n; i++) {
+        MenuRow *r = &g_rows[i];
+        SIZE sz;
+        int rw = 0;
+
+        if (r->flags & MR_SEP) continue;
+        if (GetTextExtentPoint32W(dc, r->text, (int)wlen(r->text), &sz)) rw = sz.cx;
+        if (r->accel[0] && GetTextExtentPoint32W(dc, r->accel, (int)wlen(r->accel), &sz))
+            rw += sz.cx + 28;
+        rw += 24 + (int)r->depth * 16;             /* left padding + indent */
+        if (r->flags & MR_SUBMENU) rw += 24;       /* chevron */
+        if (rw > w) w = rw;
+    }
+
+    SelectObject(dc, old);
+    ReleaseDC(g_list, dc);
+
+    if (w < 240) w = 240;
+    if (w > 480) w = 480;
+    return w;
+}
 
 static void apply_view_style(void)
 {
@@ -671,7 +829,10 @@ static void apply_view_style(void)
 
     GetClientRect(g_list, &rc);
     if (g_view_menu) {
-        SendMessageW(g_list, LVM_SETCOLUMNWIDTH, COL_NAME, rc.right);
+        g_menu_w = measure_menu_width();
+        if (g_menu_w <= 0) g_menu_w = 240;
+        if (g_menu_w > rc.right - 2) g_menu_w = rc.right - 2;
+        SendMessageW(g_list, LVM_SETCOLUMNWIDTH, COL_NAME, g_menu_w);
         for (i = 1; i < COL_COUNT; i++)
             SendMessageW(g_list, LVM_SETCOLUMNWIDTH, i, 0);
         if (!g_il) g_il = ImageList_Create(1, 24, ILC_COLOR4, 1, 1);
@@ -1041,8 +1202,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         layout_children(LOWORD(lp), HIWORD(lp));
         if (g_view_menu && g_list) {
             RECT rc;
+            int w;
             GetClientRect(g_list, &rc);
-            SendMessageW(g_list, LVM_SETCOLUMNWIDTH, COL_NAME, rc.right);
+            w = g_menu_w > 0 ? g_menu_w : rc.right;
+            if (w > rc.right - 2) w = rc.right - 2;
+            SendMessageW(g_list, LVM_SETCOLUMNWIDTH, COL_NAME, w);
         }
         return 0;
 
@@ -1174,9 +1338,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return CDRF_DODEFAULT;
             }
 
+            case NM_CLICK: {
+                NMLISTVIEW *lv = (NMLISTVIEW *)lp;
+                if (g_view_menu && lv->iItem >= 0) toggle_submenu(lv->iItem);
+                return 0;
+            }
+
+            case LVN_KEYDOWN: {
+                NMLVKEYDOWN *kd = (NMLVKEYDOWN *)lp;
+                int row;
+                MenuRow *mr;
+
+                if (!g_view_menu) break;
+                if (kd->wVKey != VK_RIGHT && kd->wVKey != VK_LEFT &&
+                    kd->wVKey != VK_RETURN) break;
+
+                row = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+                mr = menurow_at_row(row);
+                if (mr && (mr->flags & MR_SUBMENU)) {
+                    BOOL folded = (mr->flags & MR_COLLAPSED) != 0;
+                    if (kd->wVKey == VK_LEFT ? !folded : folded) toggle_submenu(row);
+                }
+                return 0;
+            }
+
             case NM_DBLCLK: {
-                Entry *e = action_entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
-                                                                 (WPARAM)-1, LVNI_SELECTED));
+                NMLISTVIEW *lv = (NMLISTVIEW *)lp;
+                MenuRow *mr = g_view_menu ? menurow_at_row(lv->iItem) : NULL;
+                Entry *e;
+
+                /* a submenu row was already folded/unfolded by the click */
+                if (mr && (mr->flags & MR_SUBMENU)) return 0;
+
+                e = action_entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
+                                                         (WPARAM)-1, LVNI_SELECTED));
                 if (e && e->kind == KIND_VERB)
                     do_action((e->state & SB_LEGACYDISABLE) ? BTN_ENABLE : BTN_DISABLE);
                 return 0;

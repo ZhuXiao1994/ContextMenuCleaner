@@ -19,8 +19,10 @@
 /* row flags */
 #define MR_SEP      0x0001u   /* separator line                             */
 #define MR_DISABLED 0x0002u   /* greyed out (shell would not run it)        */
-#define MR_SUBMENU  0x0004u   /* cascading submenu - children not expanded  */
+#define MR_SUBMENU  0x0004u   /* cascading submenu - has child rows         */
 #define MR_DEFAULT  0x0008u   /* bold / default item                        */
+#define MR_COLLAPSED 0x0100u  /* UI state only: this submenu is folded      */
+#define MR_FROMFOLDER 0x0020u /* read from the submenu's own source folder  */
 
 typedef struct {
     WCHAR text[200];    /* display text, '&' stripped                       */
@@ -28,6 +30,8 @@ typedef struct {
     WCHAR verb[80];     /* canonical verb from GetCommandString(GCS_VERBW)   */
     WCHAR handler[48];  /* CLSID of the handler that produced it, if known   */
     UINT  flags;
+    UINT  depth;        /* 0 = top level, 1 = first submenu, ...             */
+    int   parent;       /* index of the submenu row that owns this one, -1   */
     int   entry;        /* index into the UI's entry list, -1 = no key       */
 } MenuRow;
 

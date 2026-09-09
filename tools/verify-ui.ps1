@@ -36,6 +36,11 @@ public class Probe {
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+    public static int ClientWidth(IntPtr h) { RECT r; GetClientRect(h, out r); return r.Right - r.Left; }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
     [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")]
     static extern IntPtr SendMessageCD(IntPtr h, int msg, IntPtr wp, ref COPYDATASTRUCT lp);
@@ -106,6 +111,23 @@ public class Probe {
         var t = new StringBuilder(256); GetWindowText(h, t, 256); return t.ToString();
     }
     public static void CloseWindow(IntPtr h) { PostMessage(h, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero); }
+}
+'@
+
+# ListView messages that carry pointers are NOT marshalled across processes, and
+# a blocking SendMessage(WM_LBUTTONDOWN) deadlocks because the ListView enters a
+# modal drag loop - so post the mouse messages instead.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class Click {
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    public static void Row(IntPtr h, int x, int y) {
+        IntPtr lp = (IntPtr)((y << 16) | (x & 0xFFFF));
+        PostMessage(h, 0x0201 /* WM_LBUTTONDOWN */, (IntPtr)1, lp);
+        PostMessage(h, 0x0202 /* WM_LBUTTONUP */,   (IntPtr)0, lp);
+    }
 }
 '@
 
@@ -198,6 +220,101 @@ Check ($dtxt -match '模拟菜单：') 'mock menu view is the default for a targ
 Check ($stat -match '模拟菜单') 'status bar reports the mock menu'
 Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'mock menu hides the column header'
 
+# ---- the mock menu must look like a popup, not a full-width table ---------
+$colW = [int][Probe]::MsgLP($list, 0x101D, [IntPtr]0, [IntPtr]0)   # LVM_GETCOLUMNWIDTH
+$cliW = [Probe]::ClientWidth($list)
+Write-Host "menu column width: $colW  list client width: $cliW"
+Check ($colW -ge 200 -and $colW -le 480) 'menu column is a bounded popup width'
+Check ($colW -lt $cliW - 40) 'menu column does not stretch across the window'
+
+# ---- submenu contents: dumped, shown, and foldable ------------------------
+# Ask the worker for the same menu the GUI is showing, so the check knows which
+# row owns a submenu and how many rows are inside it.
+$dump = Join-Path $env:TEMP "rkm-probe-menu.txt"
+Remove-Item $dump -ErrorAction SilentlyContinue
+$worker = Start-Process -FilePath $Exe -PassThru -Wait -NoNewWindow `
+          -ArgumentList @('--menudump', $dump, (Resolve-Path $Exe).Path)
+Start-Sleep -Milliseconds 400
+$mlines = @(([IO.File]::ReadAllText($dump, [Text.Encoding]::Unicode) -split "`r`n") |
+            Where-Object { $_ -match '^[IS]\|' })
+$topRows = @($mlines | Where-Object { $_ -match '^I\|0\|' }).Count
+$childRows = @($mlines | Where-Object { $_ -match '^[IS]\|1\|' }).Count
+Write-Host "dumped rows: $($mlines.Count)  top-level: $topRows  submenu rows: $childRows"
+Check ($childRows -gt 0) 'the shell menu really has submenu contents to show'
+Check ($fileRows -eq $mlines.Count) 'the mock menu lists every row, submenu children included'
+Check ($fileRows -gt $topRows) 'submenu contents are expanded by default'
+
+# first top-level submenu row that has children
+$subIdx = -1; $subKids = 0
+for ($i = 0; $i -lt $mlines.Count; $i++) {
+    if ($mlines[$i] -match '^I\|0\|(\d+)\|' -and ([int]$Matches[1] -band 4)) {
+        $k = 0
+        for ($j = $i + 1; $j -lt $mlines.Count; $j++) {
+            if ($mlines[$j] -match '^[IS]\|0') { break }
+            $k++
+        }
+        if ($k -gt 0) { $subIdx = $i; $subKids = $k; break }
+    }
+}
+Write-Host "submenu row index: $subIdx  rows inside: $subKids"
+Check ($subIdx -ge 0) 'found a submenu row with contents'
+
+if ($subIdx -ge 0) {
+    # LVM_GETITEMSPACING does not report the real row pitch, so calibrate it by
+    # clicking: find the exact y where row 1 and row 2 start, and the difference
+    # is the pitch. Doing it from real clicks keeps this correct under any DPI.
+    function Select-AtY([IntPtr]$h, [int]$y) {
+        [Click]::Row($h, 40, $y)
+        Start-Sleep -Milliseconds 200
+        return [int][Probe]::MsgLP($h, 0x100C, [IntPtr](-1), [IntPtr]1)
+    }
+    function FirstYOfRow([IntPtr]$h, [int]$row, [int]$lo, [int]$hi) {
+        while ($hi - $lo -gt 1) {
+            $mid = [int](($lo + $hi) / 2)
+            if ((Select-AtY $h $mid) -le ($row - 1)) { $lo = $mid } else { $hi = $mid }
+        }
+        return $hi
+    }
+    $b1 = FirstYOfRow $list 1 1 200
+    $b2 = FirstYOfRow $list 2 ($b1 + 1) ($b1 + 200)
+    $cy = $b2 - $b1
+    Write-Host "row 1 starts at y=$b1, row 2 at y=$b2, pitch=$cy"
+    Check ($cy -ge 10 -and $cy -le 64) 'row pitch calibrated from real clicks'
+
+    function Click-Row([int]$row) {
+        # rows can sit below the visible area; LVM_ENSUREVISIBLE/GETTOPINDEX take
+        # no pointers, so they are safe to use across processes.
+        [void][Probe]::MsgLP($list, 0x1013, [IntPtr]$row, [IntPtr]0)
+        Start-Sleep -Milliseconds 300
+        $top = [int][Probe]::Msg($list, 0x1027)                    # LVM_GETTOPINDEX
+        $y = $b1 + ($row - $top - 1) * $cy + [int]($cy / 2)
+        [Click]::Row($list, 40, $y)
+        Start-Sleep -Milliseconds 900
+        return [int][Probe]::MsgLP($list, 0x100C, [IntPtr](-1), [IntPtr]1)
+    }
+
+    # a child row explains itself in the detail pane
+    $sel = Click-Row ($subIdx + 1)
+    Check ($sel -eq ($subIdx + 1)) 'clicked the submenu child row'
+    $cdt = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    Write-Host "child detail: $($cdt.Substring(0, [Math]::Min(160, $cdt.Length)))"
+    Check ($cdt -match '子菜单项') 'a submenu child row explains where it comes from'
+
+    # clicking the parent folds its contents away
+    $sel = Click-Row $subIdx
+    Check ($sel -eq $subIdx) 'clicked the submenu parent row'
+    $folded = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    Write-Host "rows after folding: $folded (expected $($fileRows - $subKids))"
+    Check ($folded -eq ($fileRows - $subKids)) 'clicking a submenu row folds its contents'
+
+    # and clicking it again brings them back
+    $sel = Click-Row $subIdx
+    $unfolded = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    Write-Host "rows after unfolding: $unfolded"
+    Check ($unfolded -eq $fileRows) 'clicking it again unfolds the contents'
+}
+Remove-Item $dump -ErrorAction SilentlyContinue
+
 # switch to the registry detail view and back
 [Probe]::ClickButton($main, 1102)      # IDC_BTN_BASE + BTN_VIEW
 Start-Sleep -Milliseconds 2000
@@ -227,22 +344,7 @@ $caret = [Probe]::MsgLP($tree, 0x110A, [IntPtr]9, [IntPtr]0)
 $parent = [Probe]::MsgLP($tree, 0x110A, [IntPtr]3, $caret)
 Check ($caret -ne [IntPtr]::Zero -and $parent -eq $root0) 'picked target is selected under 已选目标'
 
-# The detail pane fills in on selection. LVM_* messages that carry pointers are
-# NOT marshalled across processes, and a blocking SendMessage(WM_LBUTTONDOWN)
-# deadlocks because the ListView enters a modal drag loop - so PostMessage it.
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public class Click {
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
-    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-    public static void Row(IntPtr h, int x, int y) {
-        IntPtr lp = (IntPtr)((y << 16) | (x & 0xFFFF));
-        PostMessage(h, 0x0201 /* WM_LBUTTONDOWN */, (IntPtr)1, lp);
-        PostMessage(h, 0x0202 /* WM_LBUTTONUP */,   (IntPtr)0, lp);
-    }
-}
-'@
+# The detail pane fills in on selection.
 [Click]::Row($list, 40, 34)
 Start-Sleep -Milliseconds 1200
 Check ([Click]::IsWindow($list)) 'app survived the click (no crash)'

@@ -387,7 +387,7 @@ static int run_selftest(const WCHAR *outfile)
     {
         WCHAR tmpdir[MAX_PATH], file[MAX_PATH], dump1[MAX_PATH], dump2[MAX_PATH];
         MenuRow *rows = NULL;
-        UINT n = 0, i;
+        UINT n = 0, i, tops = 0, kids = 0, linked = 0;
         BOOL before = FALSE, after = FALSE;
         Scope tsc;
         HANDLE hf;
@@ -432,12 +432,26 @@ static int run_selftest(const WCHAR *outfile)
         CHECK(menu_dump(file, dump2), L"menu_dump rebuilds after the change");
         n = 0;
         if (menu_load(dump2, &rows, &n, NULL, NULL)) {
-            for (i = 0; i < n; i++)
+            for (i = 0; i < n; i++) {
                 if (wequal_i(rows[i].text, L"菜单项测试")) after = TRUE;
+                if (rows[i].depth == 0) tops++;
+                else {
+                    kids++;
+                    if (rows[i].parent >= 0 && (UINT)rows[i].parent < n) linked++;
+                }
+            }
             xfree(rows); rows = NULL;
         }
         CHECK(!after, L"the disabled verb is gone from the real menu");
         CHECK(n > 5, L"the rebuilt menu still contains the shell's own items");
+
+        /* The whole point of expanding submenus: a dump that stops at the parent
+         * row cannot show what the user actually sees in the submenu. */
+        wfmt(line, 900, L"INFO  menu rows: %u top-level, %u inside submenus\r\n",
+             tops, kids);
+        buf_addw(&b, line);
+        CHECK(kids > 0, L"the real menu dump includes submenu children");
+        CHECK(linked == kids, L"every submenu child points at its parent row");
 
         DeleteFileW(dump1);
         DeleteFileW(dump2);

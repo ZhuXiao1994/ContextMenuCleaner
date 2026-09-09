@@ -4,6 +4,7 @@
 #include <objbase.h>
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shellapi.h>
 
 /* ---------------------------------------------------------------- writing */
@@ -207,6 +208,241 @@ const WCHAR *menu_last_error(void)
     return g_stage;
 }
 
+/* A submenu can be several levels deep ("发送到 > 蓝牙设备 > ..."), and a handler
+ * that recurses would otherwise spin forever. */
+#define MENU_MAX_DEPTH 4
+#define MENU_MAX_ROWS  800
+
+/* "发送到(N)" -> "发送到": the shell appends the accelerator to the text. */
+static void strip_accel_suffix(WCHAR *s)
+{
+    size_t n = wlen(s);
+
+    if (n >= 3 && s[n - 1] == L')' && s[n - 3] == L'(') s[n - 3] = 0;
+}
+
+/* Explorer builds the "发送到" submenu from a folder at the moment it opens,
+ * without routing it through any IContextMenu - so asking the shell for the
+ * menu is not enough, and the only honest way to show what is in it is to read
+ * that folder ourselves. */
+static BOOL sendto_dir(WCHAR *dir, size_t cap)
+{
+    return SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_SENDTO, NULL, SHGFP_TYPE_CURRENT, dir));
+}
+
+/* The label comes from a shell32 string resource, not from the folder name
+ * (which is "SendTo" in every locale), so resolve it the same way the shell
+ * does: the id is stable, the text is localized. */
+static BOOL sendto_label(WCHAR *out, size_t cap)
+{
+    WCHAR s[300];
+    size_t i = 0;
+    const WCHAR *p;
+
+    if (FAILED(SHLoadIndirectString(L"@shell32.dll,-30312", s, 300, NULL))) return FALSE;
+    for (p = s; *p && i + 1 < cap; p++) {
+        if (*p == L'&') continue;
+        out[i++] = *p;
+    }
+    out[i] = 0;
+    strip_accel_suffix(out);
+    return out[0] != 0;
+}
+
+/* Does the submenu already carry an item with this label? The shell adds some
+ * of the "发送到" entries itself, so reading the folder can produce the same
+ * name twice. */
+static BOOL menu_has_text(HMENU hm, const WCHAR *name)
+{
+    int n = GetMenuItemCount(hm), i;
+
+    for (i = 0; i < n; i++) {
+        MENUITEMINFOW mii;
+        WCHAR raw[300], text[240], accel[64];
+
+        memset(&mii, 0, sizeof(mii));
+        raw[0] = 0;
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_FTYPE | MIIM_STRING;
+        mii.dwTypeData = raw;
+        mii.cch = 300;
+        if (!GetMenuItemInfoW(hm, (UINT)i, TRUE, &mii)) continue;
+        if (mii.fType & MFT_SEPARATOR) continue;
+        split_label(raw, text, 240, accel, 64);
+        if (wequal_i(text, name)) return TRUE;
+    }
+    return FALSE;
+}
+
+/* The display names of the shortcuts inside a folder, exactly as the shell
+ * would label them in a menu. */
+static void dump_folder_items(Buf *b, const WCHAR *dir, HMENU sub, UINT depth,
+                              UINT *count)
+{
+    PIDLIST_ABSOLUTE pidl = NULL;
+    IShellFolder *sf = NULL;
+    IEnumIDList *e = NULL;
+
+    if (FAILED(SHParseDisplayName(dir, NULL, &pidl, 0, NULL))) return;
+    if (FAILED(SHBindToObject(NULL, pidl, NULL, &IID_IShellFolder, (void **)&sf)))
+        goto done;
+    if (FAILED(sf->lpVtbl->EnumObjects(sf, NULL,
+                                       SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &e)))
+        goto done;
+
+    for (;;) {
+        LPITEMIDLIST child = NULL;
+        ULONG got = 0;
+        STRRET sr;
+        WCHAR name[300], line[800];
+
+        if (*count >= MENU_MAX_ROWS) break;
+        if (e->lpVtbl->Next(e, 1, &child, &got) != S_OK || got != 1) break;
+
+        memset(&sr, 0, sizeof(sr));
+        if (SUCCEEDED(sf->lpVtbl->GetDisplayNameOf(sf, child, SHGDN_INFOLDER, &sr)) &&
+            SUCCEEDED(StrRetToBufW(&sr, child, name, 300)) && name[0] &&
+            !menu_has_text(sub, name)) {
+            scrub(name);
+            wfmt(line, 800, L"I|%u|%u|%s||\r\n", depth, (unsigned)MR_FROMFOLDER, name);
+            put16(b, line);
+            (*count)++;
+        }
+        CoTaskMemFree(child);
+    }
+
+done:
+    if (e)    e->lpVtbl->Release(e);
+    if (sf)   sf->lpVtbl->Release(sf);
+    if (pidl) CoTaskMemFree(pidl);
+}
+
+/* Walk one HMENU level. Child submenus are expanded immediately: a menu that
+ * stops at "发送到 ▸" tells the user nothing, which is exactly the complaint
+ * this view exists to fix.
+ *
+ * The canonical verb is read at the top level only. Submenu item ids live in
+ * their own space (handlers fill them lazily and Explorer routes them through
+ * IContextMenu2/3), so asking the top-level IContextMenu about them would
+ * attribute the wrong verb. */
+static void dump_level(Buf *b, IContextMenu *cm, HMENU hm, UINT depth, UINT *count)
+{
+    int n, i;
+
+    if (depth > MENU_MAX_DEPTH) return;
+    n = GetMenuItemCount(hm);
+
+    for (i = 0; i < n; i++) {
+        MENUITEMINFOW mii;
+        WCHAR raw[300], text[240], accel[64], verb[96], line[800];
+        UINT flags = 0;
+
+        if (*count >= MENU_MAX_ROWS) return;
+
+        memset(&mii, 0, sizeof(mii));
+        raw[0] = 0;
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU |
+                    MIIM_STRING | MIIM_BITMAP;
+        mii.dwTypeData = raw;
+        mii.cch = 300;
+        if (!GetMenuItemInfoW(hm, (UINT)i, TRUE, &mii)) continue;
+
+        if (mii.fType & MFT_SEPARATOR) {
+            wfmt(line, 800, L"S|%u\r\n", depth);
+            put16(b, line);
+            (*count)++;
+            continue;
+        }
+
+        text[0] = accel[0] = verb[0] = 0;
+        split_label(raw, text, 240, accel, 64);
+        scrub(text);
+        scrub(accel);
+
+        if (mii.fState & (MFS_DISABLED | MFS_GRAYED)) flags |= MR_DISABLED;
+        if (mii.hSubMenu) flags |= MR_SUBMENU;
+        if (mii.fState & MFS_DEFAULT) flags |= MR_DEFAULT;
+
+        /* GCS_VERBW gives the canonical verb name; that is what lets the UI
+         * map a menu row back to the registry key that produced it. */
+        if (depth == 0 && mii.wID) {
+            if (cm->lpVtbl->GetCommandString(cm, (UINT_PTR)(mii.wID - 1), GCS_VERBW,
+                                             NULL, (LPSTR)verb, 96) != S_OK)
+                verb[0] = 0;
+            else
+                scrub(verb);
+        }
+
+        /* an owner-drawn item with no text is not a row the user can recognise */
+        if (!text[0] && !verb[0] && !mii.hSubMenu) continue;
+
+        wfmt(line, 800, L"I|%u|%u|%s|%s|%s\r\n", depth, (unsigned)flags,
+             text, accel, verb);
+        put16(b, line);
+        (*count)++;
+
+        if (mii.hSubMenu) dump_level(b, cm, mii.hSubMenu, depth + 1, count);
+
+        if (mii.hSubMenu && depth == 0) {
+            WCHAR dir[MAX_PATH], sname[300], bare[240];
+
+            wcpy(bare, 240, text);
+            strip_accel_suffix(bare);
+            if (sendto_label(sname, 300) && wequal_i(sname, bare) &&
+                sendto_dir(dir, MAX_PATH))
+                dump_folder_items(b, dir, mii.hSubMenu, depth + 1, count);
+        }
+    }
+}
+
+/* Explorer fills some submenus only at the moment they are opened: it forwards
+ * WM_INITMENUPOPUP to the IContextMenu that owns the popup. Without that, a dump
+ * stops at "发送到 ▸" and shows none of its contents - the whole point of this
+ * view is to show them. */
+static void init_submenus(IContextMenu *cm, HMENU hm)
+{
+    IContextMenu3 *cm3 = NULL;
+    IContextMenu2 *cm2 = NULL;
+    int n, i;
+
+    if (!cm) return;
+    if (FAILED(cm->lpVtbl->QueryInterface(cm, &IID_IContextMenu3, (void **)&cm3)) || !cm3) {
+        if (FAILED(cm->lpVtbl->QueryInterface(cm, &IID_IContextMenu2, (void **)&cm2)) || !cm2)
+            return;
+    }
+
+    n = GetMenuItemCount(hm);
+
+    /* Some implementations only fill a nested submenu when they are told the
+     * whole popup is opening, so ask for both shapes. */
+    if (cm3) {
+        LRESULT res = 0;
+        cm3->lpVtbl->HandleMenuMsg2(cm3, WM_INITMENUPOPUP, (WPARAM)hm, 0, &res);
+    }
+
+    for (i = 0; i < n; i++) {
+        MENUITEMINFOW mii;
+
+        memset(&mii, 0, sizeof(mii));
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_SUBMENU;
+        if (!GetMenuItemInfoW(hm, (UINT)i, TRUE, &mii) || !mii.hSubMenu) continue;
+
+        if (cm3) {
+            LRESULT res = 0;
+            cm3->lpVtbl->HandleMenuMsg2(cm3, WM_INITMENUPOPUP,
+                                        (WPARAM)mii.hSubMenu, (LPARAM)i, &res);
+        } else {
+            cm2->lpVtbl->HandleMenuMsg(cm2, WM_INITMENUPOPUP,
+                                       (WPARAM)mii.hSubMenu, (LPARAM)i);
+        }
+    }
+
+    if (cm3) cm3->lpVtbl->Release(cm3);
+    if (cm2) cm2->lpVtbl->Release(cm2);
+}
+
 BOOL menu_dump(const WCHAR *path, const WCHAR *outfile)
 {
     PIDLIST_ABSOLUTE pidl = NULL;
@@ -216,7 +452,7 @@ BOOL menu_dump(const WCHAR *path, const WCHAR *outfile)
     HMENU hmenu = NULL;
     Buf b;
     BOOL ok = FALSE;
-    int n, i;
+    UINT count = 0;
     WCHAR clean[MAX_PATH];
 
     if (!path || !*path || !outfile) return FALSE;
@@ -257,48 +493,11 @@ BOOL menu_dump(const WCHAR *path, const WCHAR *outfile)
         put16(&b, head);
     }
 
-    n = GetMenuItemCount(hmenu);
-    for (i = 0; i < n; i++) {
-        MENUITEMINFOW mii;
-        WCHAR raw[300], text[240], accel[64], verb[96], line[800];
-        UINT flags = 0;
+    g_stage = L"init-submenus";
+    init_submenus(cm, hmenu);
 
-        memset(&mii, 0, sizeof(mii));
-        raw[0] = 0;
-        mii.cbSize = sizeof(mii);
-        mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU |
-                    MIIM_STRING | MIIM_BITMAP;
-        mii.dwTypeData = raw;
-        mii.cch = 300;
-        if (!GetMenuItemInfoW(hmenu, (UINT)i, TRUE, &mii)) continue;
-
-        if (mii.fType & MFT_SEPARATOR) {
-            put16(&b, L"S\r\n");
-            continue;
-        }
-
-        text[0] = accel[0] = verb[0] = 0;
-        split_label(raw, text, 240, accel, 64);
-        scrub(text);
-        scrub(accel);
-
-        if (mii.fState & (MFS_DISABLED | MFS_GRAYED)) flags |= MR_DISABLED;
-        if (mii.hSubMenu) flags |= MR_SUBMENU;
-        if (mii.fState & MFS_DEFAULT) flags |= MR_DEFAULT;
-
-        /* GCS_VERBW gives the canonical verb name; that is what lets the UI
-         * map a menu row back to the registry key that produced it. */
-        if (mii.wID) {
-            if (cm->lpVtbl->GetCommandString(cm, (UINT_PTR)(mii.wID - 1), GCS_VERBW,
-                                             NULL, (LPSTR)verb, 96) != S_OK)
-                verb[0] = 0;
-            else
-                scrub(verb);
-        }
-
-        wfmt(line, 800, L"I|%u|%s|%s|%s\r\n", (unsigned)flags, text, accel, verb);
-        put16(&b, line);
-    }
+    g_stage = L"walk";
+    dump_level(&b, cm, hmenu, 0, &count);
 
     g_stage = L"save";
     ok = buf_save(&b, outfile);
@@ -423,6 +622,8 @@ BOOL menu_load(const WCHAR *outfile, MenuRow **rows, UINT *count,
     MenuRow *arr = NULL;
     MenuHandlerItem *harr = NULL;
     UINT n = 0, cap = 0, hn = 0, hcap = 0;
+    int stack[MENU_MAX_DEPTH + 2];
+    int k;
 
     *rows = NULL;
     *count = 0;
@@ -434,26 +635,44 @@ BOOL menu_load(const WCHAR *outfile, MenuRow **rows, UINT *count,
     p = buf;
     if (p[0] == 0xFEFF) p++;                       /* skip BOM */
 
+    for (k = 0; k < MENU_MAX_DEPTH + 2; k++) stack[k] = -1;
+
     while ((line = next_line(&p)) != NULL) {
-        if (line[0] == L'S' && line[1] == 0) {
+        if (line[0] == L'S' && (line[1] == 0 || line[1] == L'|')) {
+            UINT d = line[1] == L'|' ? parse_u(line + 2) : 0;
             if (n == cap) { cap = cap ? cap * 2 : 64;
                             arr = (MenuRow *)xrealloc(arr, cap * sizeof(MenuRow)); }
             memset(&arr[n], 0, sizeof(arr[n]));
             arr[n].flags = MR_SEP;
+            arr[n].depth = d;
             arr[n].entry = -1;
+            arr[n].parent = (d > 0 && d < MENU_MAX_DEPTH + 2 && stack[d - 1] >= 0)
+                            ? stack[d - 1] : -1;
             n++;
         } else if (line[0] == L'I' && line[1] == L'|') {
             const WCHAR *q = line + 2;
             WCHAR tmp[64];
+            UINT d;
             if (n == cap) { cap = cap ? cap * 2 : 64;
                             arr = (MenuRow *)xrealloc(arr, cap * sizeof(MenuRow)); }
             memset(&arr[n], 0, sizeof(arr[n]));
+            next_field(&q, tmp, 64);
+            d = parse_u(tmp);
             next_field(&q, tmp, 64);
             arr[n].flags = parse_u(tmp);
             next_field(&q, arr[n].text, 200);
             next_field(&q, arr[n].accel, 48);
             next_field(&q, arr[n].verb, 80);
+            arr[n].depth = d;
             arr[n].entry = -1;
+            /* The dump is a depth-first walk, so the row that owns this one is
+             * the last row seen at depth-1. */
+            arr[n].parent = (d > 0 && d < MENU_MAX_DEPTH + 2 && stack[d - 1] >= 0)
+                            ? stack[d - 1] : -1;
+            if (d < MENU_MAX_DEPTH + 2) {
+                stack[d] = (int)n;
+                for (k = (int)d + 1; k < MENU_MAX_DEPTH + 2; k++) stack[k] = -1;
+            }
             n++;
         } else if (items && line[0] == L'H' && line[1] == L'|') {
             const WCHAR *q = line + 2;
