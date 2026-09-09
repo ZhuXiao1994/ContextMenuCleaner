@@ -428,6 +428,98 @@ if ($subIdx -ge 0) {
     $unfolded = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
     Write-Host "rows after unfolding: $unfolded"
     Check ($unfolded -eq $fileRows) 'clicking it again unfolds the contents'
+
+    # ---- 禁用 must not reload: the row stays, greyed, ready to be re-enabled --
+    # The probe registers its own verb (the same shape the headless self-test
+    # uses), so nothing the user registered is touched.
+    $progKey = 'HKCU:\Software\Classes\RkmUiProbe.ProgID'
+    $verbKey = "$progKey\shell\RkmUiVerb"
+    $extKey  = 'HKCU:\Software\Classes\.rkmprobe'
+    $tmpFile = Join-Path $env:TEMP 'rkm-uiprobe.rkmprobe'
+    Remove-Item $extKey, $progKey -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -Path "$verbKey\command" -Force | Out-Null
+    Set-ItemProperty -Path $verbKey -Name '(Default)' -Value '界面探测项'
+    Set-ItemProperty -Path "$verbKey\command" -Name '(Default)' -Value 'cmd.exe /c echo hi'
+    New-Item -Path $extKey -Force | Out-Null
+    Set-ItemProperty -Path $extKey -Name '(Default)' -Value 'RkmUiProbe.ProgID'
+    Set-Content -Path $tmpFile -Value 'probe' -Encoding ascii
+
+    [Probe]::SendTarget($main, $tmpFile)
+    [void](Wait-Load 120)
+    $probeRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    $stView = [Probe]::Text($statuslabel)
+    Write-Host "probe target status: $($stView.Substring(0, [Math]::Min(120, $stView.Length)))"
+    # Regression guard: replacing the target node moves the tree caret, and that
+    # transient selection used to drop 简单模式 into the registry list.
+    Check ($stView -match '模拟菜单') 'a second target in 简单模式 still opens the mock menu'
+
+    $dump2 = Join-Path $env:TEMP 'rkm-probe-menu2.txt'
+    Remove-Item $dump2 -ErrorAction SilentlyContinue
+    [void](Start-Process -FilePath $Exe -PassThru -Wait -NoNewWindow `
+                         -ArgumentList @('--menudump', $dump2, $tmpFile))
+    $m2 = @(([IO.File]::ReadAllText($dump2, [Text.Encoding]::Unicode) -split "`r`n") |
+            Where-Object { $_ -match '^[IS]\|' })
+    $verbIdx = -1
+    for ($i = 0; $i -lt $m2.Count; $i++) { if ($m2[$i] -match '界面探测项') { $verbIdx = $i; break } }
+    Write-Host "probe verb at row $verbIdx of $($m2.Count) dump rows (list has $probeRows)"
+    Check ($verbIdx -ge 0) 'the probe verb shows up in the real menu'
+    Check ($probeRows -eq $m2.Count) 'the list matches the dump for the probe target'
+
+    $sel = Click-Row $verbIdx
+    Check ($sel -eq $verbIdx) 'clicked the probe verb row'
+    $d0 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    Check ($d0 -match 'RkmUiVerb') 'the row is traced to our registry verb'
+
+    $beforeRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    # 禁用/启用 append to the user's undo journal; keep it exactly as it was.
+    $journal = Join-Path $env:LOCALAPPDATA 'RightKeyManager\journal.txt'
+    $journalBak = Join-Path $env:TEMP 'rkm-probe-journal.bak'
+    if (Test-Path $journal) { Copy-Item $journal $journalBak -Force }
+    [Probe]::ClickButton($main, 1104)              # IDC_BTN_BASE + BTN_DISABLE
+    Start-Sleep -Milliseconds 1500
+    $afterRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    $stDis = [Probe]::Text($statuslabel)
+    $d1 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    Write-Host "after 禁用: rows $beforeRows -> $afterRows"
+    Write-Host "  status: $($stDis.Substring(0, [Math]::Min(130, $stDis.Length)))"
+    Check ($afterRows -eq $beforeRows) '禁用 does not reload the menu (row count unchanged)'
+    Check ([Probe]::Visible($list)) '禁用 leaves the list on screen'
+    Check ($stDis -notmatch '正在') '禁用 does not start a reload'
+    Check ($stDis -match '已禁用') 'the status bar reports the item as disabled'
+    Check ($d1 -match '已禁用') 'the row stays selected and reports 已禁用'
+    Check ($d1 -match '灰色') 'the detail pane explains the grey row'
+    Check ((Get-ItemProperty -Path $verbKey -Name 'LegacyDisable' -ErrorAction SilentlyContinue) -ne $null) `
+          'LegacyDisable really landed in the registry'
+
+    # 撤销 also has to avoid the reload: it re-reads the registry and re-attaches
+    # the rows to the new entries, keeping the list (and the selection) as it is.
+    [Probe]::ClickButton($main, 1109)              # IDC_BTN_BASE + BTN_UNDO
+    Start-Sleep -Milliseconds 1500
+    $mb = [Probe]::FindDialog($proc.Id)
+    if ($mb -ne [IntPtr]::Zero) { [Probe]::CloseWindow($mb); Start-Sleep -Milliseconds 1500 }
+    $dU = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    $rowsU = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    Write-Host "undo dialog: $mb  rows: $rowsU  detail: $($dU.Substring(0, [Math]::Min(90, $dU.Length)))"
+    Check ($mb -ne [IntPtr]::Zero) '撤销 reports what it undid'
+    Check ($dU -match '状态: 启用') '撤销 restores the item without reloading the menu'
+    Check ($rowsU -eq $beforeRows) '撤销 keeps the list as it is'
+    Check ((Get-ItemProperty -Path $verbKey -Name 'LegacyDisable' -ErrorAction SilentlyContinue) -eq $null) `
+          '撤销 removed LegacyDisable again'
+
+    [Probe]::ClickButton($main, 1104)              # 禁用 again, for the 启用 path
+    Start-Sleep -Milliseconds 1200
+    [Probe]::ClickButton($main, 1105)              # IDC_BTN_BASE + BTN_ENABLE
+    Start-Sleep -Milliseconds 1500
+    $stEna = [Probe]::Text($statuslabel)
+    $d2 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    Check ($stEna -match '已启用') 'the status bar reports the item as enabled again'
+    Check ($d2 -notmatch '灰色') 'the grey note disappears after 启用'
+    Check ((Get-ItemProperty -Path $verbKey -Name 'LegacyDisable' -ErrorAction SilentlyContinue) -eq $null) `
+          'LegacyDisable is gone from the registry again'
+
+    Remove-Item $extKey, $progKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpFile, $dump2 -Force -ErrorAction SilentlyContinue
+    if (Test-Path $journalBak) { Copy-Item $journalBak $journal -Force; Remove-Item $journalBak -Force }
 }
 Remove-Item $dump -ErrorAction SilentlyContinue
 

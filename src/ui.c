@@ -69,6 +69,9 @@ static Scope   **g_nodes;
 static UINT      g_nodes_n, g_nodes_cap;
 static HTREEITEM g_ext_root, g_target_root;
 static BOOL      g_loading;
+/* TRUE while the target node is being replaced: the tree moves the caret on its
+ * own then, and those selection changes must not reload the window. */
+static BOOL      g_tree_quiet;
 
 /* 简单模式 (default): pick a file or folder, look at its real menu. Everything
  * else - the scope tree, the registry view, backup/delete/classic-menu - lives
@@ -159,7 +162,7 @@ static const WCHAR *menu_mode_text(void)
 static void update_status(void)
 {
     UINT i, active = 0, off = 0, mapped = 0;
-    WCHAR buf[600];
+    WCHAR buf[600], tail[80];
 
     /* While a worker is building the menu the list is covered by the loading
      * panel; the status bar says what step we are on and how long it has taken. */
@@ -177,11 +180,15 @@ static void update_status(void)
         wfmt(buf, 600, L"%s · %s   |   简单模式 — 请先选择文件或文件夹", os_label(),
              menu_mode_text());
     } else if (g_view_menu) {
-        for (i = 0; i < g_rows_n; i++)
+        UINT shut = 0;
+        for (i = 0; i < g_rows_n; i++) {
             if (g_rows[i].entry >= 0 || g_rows[i].handler[0]) mapped++;
-        wfmt(buf, 600, L"%s · %s   |   模拟菜单 %u 项（显示 %u，其中 %u 项可禁用/屏蔽）%s",
-             os_label(), menu_mode_text(), g_rows_n, g_vis_n, mapped,
-             g_filter[0] ? L"  [已过滤]" : L"");
+            if (g_rows[i].flags & MR_OFF) shut++;
+        }
+        wfmt(buf, 600, L"%s · %s   |   模拟菜单 %u 项（显示 %u，其中 %u 项可禁用/屏蔽）",
+             os_label(), menu_mode_text(), g_rows_n, g_vis_n, mapped);
+        if (shut) { wfmt(tail, 80, L"  已关闭 %u 项", shut); wcat(buf, 600, tail); }
+        if (g_filter[0]) wcat(buf, 600, L"  [已过滤]");
     } else {
         wfmt(buf, 600, L"%s · %s   |   共 %u 项（显示 %u 项）  启用 %u  已禁用/屏蔽 %u%s",
              os_label(), menu_mode_text(), g_entries.n, g_vis_n, active, off,
@@ -291,6 +298,55 @@ static MenuRow *menurow_at_row(int row)
 
 /* --------------------------------------------------- menu row painting */
 
+/* A row the user switched off. The real menu no longer offers it, but the row
+ * stays in the list (greyed) so it can be switched back on without waiting for
+ * a new dump. */
+static BOOL row_is_off(const MenuRow *r)
+{
+    if (r->entry >= 0 && (UINT)r->entry < g_entries.n &&
+        !entry_is_active(g_entries.v[r->entry])) return TRUE;
+    if (r->handler[0]) {
+        Entry *h = find_handler_entry(r->handler);
+        if (h && !entry_is_active(h)) return TRUE;
+    }
+    return FALSE;
+}
+
+static const WCHAR *row_off_text(const MenuRow *r)
+{
+    Entry *e = (r->entry >= 0 && (UINT)r->entry < g_entries.n)
+             ? g_entries.v[r->entry] : NULL;
+
+    if (e) {
+        if (e->state & SB_BLOCKED) return L"已屏蔽";
+        if (e->state & SB_LEGACYDISABLE) return L"已禁用";
+    }
+    return L"已屏蔽";
+}
+
+/* The label as painted: the menu's own text plus why the row is grey. */
+static void row_display(const MenuRow *r, WCHAR *out, size_t cap)
+{
+    wcpy(out, cap, r->text);
+    if (r->flags & MR_OFF) {
+        wcat(out, cap, L"  （");
+        wcat(out, cap, row_off_text(r));
+        wcat(out, cap, L"）");
+    }
+}
+
+/* Recompute which rows are off. The actions update the Entry in place, so after
+ * 禁用 / 启用 / 屏蔽 the list can be corrected without re-reading the menu. */
+static void refresh_row_state(void)
+{
+    UINT i;
+    for (i = 0; i < g_rows_n; i++) {
+        if (g_rows[i].flags & MR_SEP) continue;
+        if (row_is_off(&g_rows[i])) g_rows[i].flags |= MR_OFF;
+        else g_rows[i].flags &= ~MR_OFF;
+    }
+}
+
 /* Painted by hand so the list reads like the real popup menu: separators as
  * lines, the accelerator right-aligned, a chevron for submenus, and the
  * contents of an open submenu indented underneath its parent. */
@@ -334,8 +390,8 @@ static void draw_menu_row(LPNMLVCUSTOMDRAW cd)
         FillRect(dc, &mr, GetSysColorBrush(COLOR_HIGHLIGHT));
         SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
     } else {
-        SetTextColor(dc, (r->flags & MR_DISABLED) ? RGB(150, 150, 150)
-                                                  : GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(dc, (r->flags & (MR_DISABLED | MR_OFF)) ? RGB(150, 150, 150)
+                                                             : GetSysColor(COLOR_WINDOWTEXT));
     }
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g_font);
@@ -361,8 +417,12 @@ static void draw_menu_row(LPNMLVCUSTOMDRAW cd)
             mr.right -= sz.cx + 20;
         }
     }
-    DrawTextW(dc, r->text, -1, &mr,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    {
+        WCHAR disp[260];
+        row_display(r, disp, 260);
+        DrawTextW(dc, disp, -1, &mr,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
 
     /* the popup's right edge, so the empty area to the right reads as outside */
     {
@@ -428,7 +488,12 @@ static void detail_target_summary(void)
     SetWindowTextW(g_detail, buf);
 }
 
-static void show_entry_detail(Entry *e)
+/* Shown on a row that is currently switched off, right under its own detail. */
+static const WCHAR g_off_note[] =
+    L"\r\n本程序已经把它关掉了：真实右键菜单里不再显示它。\r\n"
+    L"这一行留在列表里（灰色）只是为了让你随时能点「启用」恢复。\r\n";
+
+static void show_entry_detail(Entry *e, const WCHAR *extra)
 {
     WCHAR buf[3200], st[80], path[1200];
 
@@ -443,6 +508,7 @@ static void show_entry_detail(Entry *e)
     if (os_is_win11() && !act_classic_menu_enabled() &&
         (e->kind == KIND_VERB || e->kind == KIND_SHELLEX))
         wcat(buf, 3200, L"Win11：该项出现在「显示更多选项」中。\r\n");
+    if (extra) wcat(buf, 3200, extra);
     SetWindowTextW(g_detail, buf);
 }
 
@@ -521,6 +587,10 @@ static void detail_handler_row(const MenuRow *r, Entry *h)
         wcat(buf, 2400, h->target);
         wcat(buf, 2400, L"\r\n");
     }
+    if (!entry_is_active(h))
+        wcat(buf, 2400,
+             L"\r\n该处理器当前已被屏蔽：它贡献的菜单项在真实右键菜单里已经消失。\r\n"
+             L"这一行留在列表里（灰色）只是为了让你随时能点「撤销」或「屏蔽」恢复。\r\n");
     SetWindowTextW(g_detail, buf);
 }
 
@@ -579,7 +649,7 @@ static void update_detail(void)
         if (g_job.active) { detail_loading(); return; }
         if (!r) { detail_menu_summary(); return; }
         if (r->flags & MR_SEP) { SetWindowTextW(g_detail, L""); return; }
-        if (e) { show_entry_detail(e); return; }
+        if (e) { show_entry_detail(e, (r->flags & MR_OFF) ? g_off_note : NULL); return; }
         {
             Entry *h = find_handler_entry(r->handler);
             if (h) { detail_handler_row(r, h); return; }
@@ -594,7 +664,7 @@ static void update_detail(void)
         else detail_target_summary();
         return;
     }
-    show_entry_detail(e);
+    show_entry_detail(e, NULL);
 }
 
 static void update_buttons(void)
@@ -745,11 +815,13 @@ static int measure_menu_width(void)
 
     for (i = 0; i < g_rows_n; i++) {
         MenuRow *r = &g_rows[i];
+        WCHAR disp[260];
         SIZE sz;
         int rw = 0;
 
         if (r->flags & MR_SEP) continue;
-        if (GetTextExtentPoint32W(dc, r->text, (int)wlen(r->text), &sz)) rw = sz.cx;
+        row_display(r, disp, 260);
+        if (GetTextExtentPoint32W(dc, disp, (int)wlen(disp), &sz)) rw = sz.cx;
         if (r->accel[0] && GetTextExtentPoint32W(dc, r->accel, (int)wlen(r->accel), &sz))
             rw += sz.cx + 28;
         rw += 24 + (int)r->depth * 16;             /* left padding + indent */
@@ -795,6 +867,34 @@ static void apply_view_style(void)
             SendMessageW(g_list, LVM_SETCOLUMNWIDTH, i, g_techw[i]);
         SendMessageW(g_list, LVM_SETIMAGELIST, LVSIL_SMALL, 0);
     }
+}
+
+/* Re-read the registry for the current scope and re-attach the menu rows to the
+ * new entries. 撤销 changes keys behind our back, so the entry list has to be
+ * rebuilt - but the menu itself is unchanged, so the user should not have to
+ * wait for a new dump. */
+static void refresh_entries(void)
+{
+    UINT i;
+
+    if (g_scope.id == 0) el_clear(&g_entries);
+    else scan_scope(&g_entries, &g_scope);
+
+    if (g_view_menu) {
+        for (i = 0; i < g_rows_n; i++) {
+            if (g_rows[i].depth > 0) continue;      /* only top rows have keys */
+            g_rows[i].entry = map_row(&g_rows[i]);
+        }
+    }
+    refresh_row_state();
+
+    /* The rows themselves are unchanged, so keep the selection: the user is
+     * looking at a row, and only its state may have changed. */
+    apply_view_style();
+    rebuild_visible();
+    update_target_label();
+    update_detail();
+    update_buttons();
 }
 
 /* --------------------------------------------------- asynchronous loading */
@@ -1092,6 +1192,7 @@ static void menu_job_finish(void)
         return;
     }
 
+    refresh_row_state();            /* items switched off earlier stay greyed */
     apply_view_style();
     clear_list_selection();
     rebuild_visible();
@@ -1233,18 +1334,24 @@ static void load_target(const WCHAR *path)
 
     if (!path || !*path) return;
     wcpy(g_target, SCOPE_PARAM, path);
-    /* 简单模式 exists to look at the real menu; 复杂模式 keeps whatever view the
-     * user last chose (its default is the registry list). */
-    if (g_simple) g_view_menu = TRUE;
 
     if (g_scope.id == SCOPE_TARGET && wequal_i(g_scope.param, path)) {
+        if (g_simple) g_view_menu = TRUE;
         update_target_label();
         load_scope(&g_scope);
         return;
     }
 
     child = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)g_target_root);
-    if (child) SendMessageW(g_tree, TVM_DELETEITEM, 0, (LPARAM)child);
+    if (child) {
+        /* Deleting the selected node moves the caret to another node, which fires
+         * TVN_SELCHANGED: that would reload the window for a scope nobody asked
+         * for and, in 简单模式, silently drop the menu view. Ignore selection
+         * changes while the target node is being swapped. */
+        g_tree_quiet = TRUE;
+        SendMessageW(g_tree, TVM_DELETEITEM, 0, (LPARAM)child);
+        g_tree_quiet = FALSE;
+    }
 
     wfmt(label, 700, L"%s    (%s)", wbasename(path),
          scan_path_is_dir(path) ? L"文件夹" : L"文件");
@@ -1252,6 +1359,10 @@ static void load_target(const WCHAR *path)
     child = tree_add(g_target_root, label, sc);
 
     SendMessageW(g_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)g_target_root);
+    /* 简单模式 exists to look at the real menu; 复杂模式 keeps whatever view the
+     * user last chose (its default is the registry list). Set this after the node
+     * swap, because the swap above can fire a transient selection change. */
+    if (g_simple) g_view_menu = TRUE;
     SendMessageW(g_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)child);   /* fires SELCHANGED */
 }
 
@@ -1330,8 +1441,38 @@ static void do_action(int btn)
     }
 
     if (any_err) MessageBoxW(g_main, first_err, L"操作未完成", MB_OK | MB_ICONWARNING);
-    load_scope(&g_scope);
-    if (!any_err && done) set_status(L"完成。");
+
+    if (btn == BTN_DELETE) {
+        /* the key is gone for good: re-read the menu so the row disappears */
+        load_scope(&g_scope);
+    } else {
+        /* 禁用 / 启用 / 屏蔽 only change state, and act_* updated the Entry in
+         * place - so correct the list instead of rebuilding it. The row the user
+         * just switched off stays where it was, greyed out, and can be switched
+         * back on without waiting for a new dump. */
+        refresh_row_state();
+        InvalidateRect(g_list, NULL, TRUE);
+        update_detail();
+        update_buttons();
+        update_status();
+    }
+
+    if (!any_err && done) {
+        switch (btn) {
+        case BTN_DISABLE:
+            set_status(L"已禁用 — 真实右键菜单里不再显示它；这一行保留（灰色），随时可以启用。");
+            break;
+        case BTN_ENABLE:
+            set_status(L"已启用 — 右键菜单里会重新出现。");
+            break;
+        case BTN_BLOCK:
+            set_status(L"已屏蔽 — 该处理器贡献的菜单项不再显示；这些行保留（灰色），随时可以恢复。");
+            break;
+        default:
+            set_status(L"完成。");
+            break;
+        }
+    }
 }
 
 static void do_backup(void)
@@ -1351,7 +1492,7 @@ static void do_undo(void)
     WCHAR msg[512];
     if (act_undo(msg, 512)) {
         MessageBoxW(g_main, msg, L"撤销", MB_OK | MB_ICONINFORMATION);
-        load_scope(&g_scope);
+        refresh_entries();      /* re-read the registry, keep the menu as it is */
     } else {
         MessageBoxW(g_main, msg, L"撤销", MB_OK | MB_ICONINFORMATION);
     }
@@ -1726,7 +1867,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (nh->code == TVN_SELCHANGEDW) {
                 NMTREEVIEWW *tv = (NMTREEVIEWW *)lp;
                 Scope *sc = (Scope *)tv->itemNew.lParam;
-                if (sc) load_scope(sc);
+                if (sc && !g_tree_quiet) load_scope(sc);
                 return 0;
             }
             if (nh->code == TVN_ITEMEXPANDINGW) {

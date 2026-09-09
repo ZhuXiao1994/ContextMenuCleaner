@@ -21,6 +21,7 @@
 #define MR_DISABLED 0x0002u   /* greyed out (shell would not run it)        */
 #define MR_SUBMENU  0x0004u   /* cascading submenu - has child rows         */
 #define MR_DEFAULT  0x0008u   /* bold / default item                        */
+#define MR_OFF      0x0010u   /* UI state only: switched off by this app    */
 #define MR_COLLAPSED 0x0100u  /* UI state only: this submenu is folded      */
 #define MR_FROMFOLDER 0x0020u /* read from the submenu's own source folder  */
 
