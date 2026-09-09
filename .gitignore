@@ -1,0 +1,17 @@
+# build output
+build/
+bin/
+*.exe
+*.dll
+*.o
+*.obj
+*.res
+*.pdb
+*.ilk
+*.map
+
+# local toolchain / scratch
+.tools/
+*.log
+dump.txt
+/tmp/
