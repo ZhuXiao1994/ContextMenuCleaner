@@ -7,6 +7,7 @@
 #include "reg.h"
 #include "model.h"
 #include "scan.h"
+#include "act.h"
 
 int ui_run(HINSTANCE inst, int show);
 
@@ -132,6 +133,164 @@ static int run_dump(const WCHAR *outfile, const WCHAR *query)
     return 0;
 }
 
+/* ----------------------------------------------------------- self test */
+
+/* Exercises the whole mutation path against a throw-away key we create in
+ * HKCU, so the GUI-less logic can be verified from a script. */
+static int run_selftest(const WCHAR *outfile)
+{
+    Buf b;
+    WCHAR line[900];
+    Scope sc;
+    EntryList list;
+    Entry *e;
+    int pass = 0, fail = 0;
+    WCHAR err[512], msg[512], backup[MAX_PATH];
+
+    buf_init(&b);
+    buf_addw(&b, L"RightKeyManager self-test\r\n=========================\r\n\r\n");
+
+    el_init(&list);
+    sc.id = SCOPE_ALLFILES;
+    sc.param[0] = 0;
+
+#define CHECK(cond, label) do { \
+        if (cond) { pass++; wfmt(line, 900, L"PASS  %s\r\n", label); } \
+        else      { fail++; wfmt(line, 900, L"FAIL  %s\r\n", label); } \
+        buf_addw(&b, line); } while (0)
+
+    /* --- set up a throw-away verb ------------------------------------ */
+    act_journal_clear();
+    reg_del_key(HIVE_HKCU, L"*\\shell\\RkmSelfTest");
+    CHECK(reg_set_str(HIVE_HKCU, L"*\\shell\\RkmSelfTest", NULL, L"自检项"),
+          L"create test verb key");
+    CHECK(reg_set_str(HIVE_HKCU, L"*\\shell\\RkmSelfTest\\command", NULL,
+                      L"cmd.exe /c echo hello"),
+          L"create test verb command");
+
+    /* --- scan must find it ------------------------------------------- */
+    scan_scope(&list, &sc);
+    e = el_find(&list, KIND_VERB, L"*", L"RkmSelfTest");
+    CHECK(e != NULL, L"scan finds the test verb");
+    if (!e) goto cleanup;
+    CHECK(wequal_i(e->title, L"自检项"), L"verb title resolved from default value");
+    CHECK(wcontains_i(e->target, L"echo hello"), L"verb command resolved");
+    CHECK(entry_is_active(e), L"verb reported as active");
+
+    /* --- disable ------------------------------------------------------ */
+    CHECK(act_disable(e, err, 512), L"act_disable returns success");
+    {
+        HKEY h = reg_open(HIVE_HKCU, L"*\\shell\\RkmSelfTest");
+        CHECK(h && reg_has_value(h, L"LegacyDisable"), L"LegacyDisable written to HKCU");
+        if (h) RegCloseKey(h);
+    }
+    CHECK((e->state & SB_LEGACYDISABLE) != 0, L"entry state flagged disabled");
+
+    /* rescan: the entry must now read as disabled */
+    scan_scope(&list, &sc);
+    e = el_find(&list, KIND_VERB, L"*", L"RkmSelfTest");
+    CHECK(e && (e->state & SB_LEGACYDISABLE), L"rescan reports disabled");
+
+    /* --- backup ------------------------------------------------------- */
+    CHECK(act_backup(&list, &sc, backup, MAX_PATH), L"act_backup writes a .reg file");
+    {
+        HANDLE hf = CreateFileW(backup, GENERIC_READ, FILE_SHARE_READ, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, L"backup file exists");
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    }
+
+    /* --- undo (should re-enable) -------------------------------------- */
+    CHECK(act_undo(msg, 512), L"act_undo reverts the disable");
+    {
+        HKEY h = reg_open(HIVE_HKCU, L"*\\shell\\RkmSelfTest");
+        CHECK(!h || !reg_has_value(h, L"LegacyDisable"), L"LegacyDisable removed by undo");
+        if (h) RegCloseKey(h);
+    }
+    CHECK(!act_has_journal(), L"journal drained after undo");
+
+    /* --- enable ------------------------------------------------------- */
+    scan_scope(&list, &sc);
+    e = el_find(&list, KIND_VERB, L"*", L"RkmSelfTest");
+    if (e) {
+        act_disable(e, err, 512);
+        CHECK(act_enable(e, err, 512), L"act_enable returns success");
+    }
+    {
+        HKEY h = reg_open(HIVE_HKCU, L"*\\shell\\RkmSelfTest");
+        CHECK(h != NULL, L"original key survives disable+enable");
+        CHECK(h && !reg_has_value(h, L"LegacyDisable"), L"no LegacyDisable left");
+        if (h) RegCloseKey(h);
+    }
+
+    /* --- delete ------------------------------------------------------- */
+    scan_scope(&list, &sc);
+    e = el_find(&list, KIND_VERB, L"*", L"RkmSelfTest");
+    if (e) {
+        CHECK(act_delete(e, err, 512), L"act_delete removes an HKCU key");
+        CHECK(!reg_key_exists(HIVE_HKCU, L"*\\shell\\RkmSelfTest"), L"key gone after delete");
+    }
+
+    /* --- HKLM shadow: the core safety mechanism ----------------------- */
+    /* Disabling an HKLM-owned verb must work by writing an HKCU shadow key
+     * that shows up in the merged HKCR view, leaving HKLM untouched.
+     * We use a verb that never appears in a real menu (ProgrammaticAccessOnly). */
+    reg_del_key(HIVE_HKCU, L"*\\shell\\removeproperties");   /* drop a stale shadow */
+    scan_scope(&list, &sc);
+    {
+        Entry *hklm = NULL;
+        UINT i;
+        for (i = 0; i < list.n; i++) {
+            Entry *x = list.v[i];
+            if (x->kind == KIND_VERB && x->hive == HIVE_HKLM64 &&
+                wequal_i(x->owner, L"*") && wequal_i(x->name, L"removeproperties")) {
+                hklm = x;
+                break;
+            }
+        }
+        if (!hklm) {
+            wfmt(line, 900, L"SKIP  HKLM shadow test (removeproperties verb not present)\r\n");
+            buf_addw(&b, line);
+        } else {
+            WCHAR rel[768];
+            HKEY hk;
+            entry_keypath(hklm, rel, 768);
+
+            CHECK(act_disable(hklm, err, 512), L"disable an HKLM-owned verb via HKCU shadow");
+            hk = NULL;
+            if (RegOpenKeyExW(HKEY_CLASSES_ROOT, rel, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                CHECK(reg_has_value(hk, L"LegacyDisable"),
+                      L"merged HKCR view exposes LegacyDisable");
+                RegCloseKey(hk);
+            } else {
+                CHECK(FALSE, L"merged HKCR view exposes LegacyDisable");
+            }
+            hk = reg_open(HIVE_HKLM64, rel);
+            CHECK(hk != NULL && !reg_has_value(hk, L"LegacyDisable"),
+                  L"HKLM original left untouched");
+            if (hk) RegCloseKey(hk);
+
+            CHECK(act_enable(hklm, err, 512), L"re-enable the HKLM verb");
+            hk = reg_open(HIVE_HKLM64, rel);
+            CHECK(hk != NULL, L"HKLM verb still present after disable+enable");
+            if (hk) RegCloseKey(hk);
+            CHECK(!reg_key_exists(HIVE_HKCU, rel), L"HKCU shadow key removed on re-enable");
+        }
+    }
+
+cleanup:
+    reg_del_key(HIVE_HKCU, L"*\\shell\\RkmSelfTest");
+    act_notify_shell();
+    el_free(&list);
+
+    wfmt(line, 900, L"\r\n%d passed, %d failed\r\n", pass, fail);
+    buf_addw(&b, line);
+    buf_save(&b, outfile);
+    buf_free(&b);
+#undef CHECK
+    return fail ? 1 : 0;
+}
+
 /* ---------------------------------------------------------------- entry */
 
 void wWinMainCRTStartup(void)
@@ -141,6 +300,12 @@ void wWinMainCRTStartup(void)
 
     if (argc >= 3 && wequal_i(argv[1], L"--dump")) {
         int rc = run_dump(argv[2], argc >= 4 ? argv[3] : L"files");
+        if (argv) LocalFree(argv);
+        ExitProcess((UINT)rc);
+    }
+
+    if (argc >= 3 && wequal_i(argv[1], L"--selftest")) {
+        int rc = run_selftest(argv[2]);
         if (argv) LocalFree(argv);
         ExitProcess((UINT)rc);
     }

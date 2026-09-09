@@ -124,12 +124,26 @@ BOOL reg_set_str(UINT hive, const WCHAR *sub, const WCHAR *name, const WCHAR *va
     return r == ERROR_SUCCESS;
 }
 
+/* Open an existing key with write access (HKCU only). */
+static HKEY reg_open_write(UINT hive, const WCHAR *sub)
+{
+    HKEY h = NULL;
+    WCHAR full[768];
+    if (hive != HIVE_HKCU) return NULL;
+    wcpy(full, 768, hive_path(hive));
+    if (sub && *sub) { wcat(full, 768, L"\\"); wcat(full, 768, sub); }
+    if (RegOpenKeyExW(hive_root(hive), full, 0,
+                      KEY_READ | KEY_WRITE | hive_sam(hive), &h) != ERROR_SUCCESS)
+        return NULL;
+    return h;
+}
+
 BOOL reg_del_value(UINT hive, const WCHAR *sub, const WCHAR *name)
 {
     HKEY h;
     LONG r;
     if (hive != HIVE_HKCU) return FALSE;
-    h = reg_open(hive, sub);
+    h = reg_open_write(hive, sub);
     if (!h) return FALSE;
     r = RegDeleteValueW(h, name);
     RegCloseKey(h);

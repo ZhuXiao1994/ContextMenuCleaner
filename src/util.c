@@ -174,11 +174,12 @@ static void put_int(WCHAR *out, size_t cap, size_t *i, int v)
     put_uint(out, cap, i, u, 10, 0);
 }
 
-static void pad_str(WCHAR *out, size_t cap, size_t *i, const WCHAR *s, int width, int left)
+static void pad_str(WCHAR *out, size_t cap, size_t *i, const WCHAR *s,
+                    int width, int left, WCHAR fill)
 {
     int pad = width - (int)wlen(s);
     if (pad < 0) pad = 0;
-    if (!left) while (pad--) put_ch(out, cap, i, L' ');
+    if (!left) while (pad--) put_ch(out, cap, i, fill);
     put_str(out, cap, i, s);
     if (left) while (pad--) put_ch(out, cap, i, L' ');
 }
@@ -192,15 +193,17 @@ void wfmt(WCHAR *out, size_t cap, const WCHAR *fmt, ...)
     __builtin_va_start(ap, fmt);
     for (; *fmt; fmt++) {
         int left = 0, width = 0;
+        WCHAR fill = L' ';
 
         if (*fmt != L'%') { put_ch(out, cap, &i, *fmt); continue; }
         fmt++;
         if (*fmt == L'-') { left = 1; fmt++; }
+        if (*fmt == L'0') { fill = L'0'; fmt++; }
         while (*fmt >= L'0' && *fmt <= L'9') { width = width * 10 + (int)(*fmt - L'0'); fmt++; }
 
         switch (*fmt) {
         case L's':
-            pad_str(out, cap, &i, __builtin_va_arg(ap, const WCHAR *), width, left);
+            pad_str(out, cap, &i, __builtin_va_arg(ap, const WCHAR *), width, left, L' ');
             break;
         case L'd':
         case L'u':
@@ -212,14 +215,14 @@ void wfmt(WCHAR *out, size_t cap, const WCHAR *fmt, ...)
             else if (*fmt == L'u') put_uint(tmp, 24, &k, __builtin_va_arg(ap, unsigned int), 10, 0);
             else                   put_uint(tmp, 24, &k, __builtin_va_arg(ap, unsigned int), 16, *fmt == L'X');
             tmp[k < 24 ? k : 23] = 0;
-            pad_str(out, cap, &i, tmp, width, left);
+            pad_str(out, cap, &i, tmp, width, left, fill);
             break;
         }
         case L'c': {
             WCHAR t[2];
             t[0] = (WCHAR)__builtin_va_arg(ap, int);
             t[1] = 0;
-            pad_str(out, cap, &i, t, width, left);
+            pad_str(out, cap, &i, t, width, left, L' ');
             break;
         }
         case L'%': put_ch(out, cap, &i, L'%'); break;
@@ -259,6 +262,17 @@ void sl_add(StrList *l, const WCHAR *s)
         l->cap = nc;
     }
     l->v[l->n++] = xwdup(s);
+}
+
+void sl_sort(StrList *l)
+{
+    UINT i, j;
+    for (i = 1; i < l->n; i++) {
+        WCHAR *key = l->v[i];
+        j = i;
+        while (j > 0 && wicmp(l->v[j - 1], key) > 0) { l->v[j] = l->v[j - 1]; j--; }
+        l->v[j] = key;
+    }
 }
 
 BOOL sl_contains_i(const StrList *l, const WCHAR *s)

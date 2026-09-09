@@ -49,6 +49,7 @@ typedef struct {
 void sl_init(StrList *l);
 void sl_free(StrList *l);
 void sl_add(StrList *l, const WCHAR *s);
+void sl_sort(StrList *l);
 BOOL sl_contains_i(const StrList *l, const WCHAR *s);
 
 /* ---- growable byte buffer (used for .reg export) ---- */
