@@ -17,9 +17,43 @@ const WCHAR *scope_label(UINT id)
     case SCOPE_LIBRARY:  return L"库";
     case SCOPE_EXT:      return L"文件类型";
     case SCOPE_PROGID:   return L"文件类型 (ProgID)";
+    case SCOPE_TARGET:   return L"已选目标";
     case SCOPE_SEARCH:   return L"全部 (较慢)";
     default:             return L"?";
     }
+}
+
+/* ------------------------------------------------------- path inspection */
+
+void scan_target_ext(const WCHAR *path, WCHAR *out, size_t cap)
+{
+    const WCHAR *base, *dot = NULL, *p;
+
+    if (cap) out[0] = 0;
+    if (!path || !*path) return;
+
+    base = wbasename(path);
+    for (p = base; *p; p++) if (*p == L'.') dot = p;
+    if (dot && dot > base && dot[1]) {
+        wcpy(out, cap, dot);
+        wlower_str(out);
+    }
+}
+
+BOOL scan_path_is_dir(const WCHAR *path)
+{
+    DWORD a;
+    if (!path || !*path) return FALSE;
+    a = GetFileAttributesW(path);
+    if (a == INVALID_FILE_ATTRIBUTES) return FALSE;
+    return (a & FILE_ATTRIBUTE_DIRECTORY) ? TRUE : FALSE;
+}
+
+static BOOL path_is_drive_root(const WCHAR *p)
+{
+    if (!p[0] || p[1] != L':') return FALSE;
+    if (p[2] == 0) return TRUE;
+    return (p[2] == L'\\' && p[3] == 0) ? TRUE : FALSE;
 }
 
 static void add_owner(StrList *l, const WCHAR *s)
@@ -336,7 +370,7 @@ static void scan_openwith_list(EntryList *out, const WCHAR *ext)
 
 /* --------------------------------------------------------------- scope */
 
-static void build_owners(const Scope *sc, StrList *owners)
+void scan_scope_owners(const Scope *sc, StrList *owners)
 {
     switch (sc->id) {
     case SCOPE_ALLFILES: add_owner(owners, L"*"); break;
@@ -364,6 +398,31 @@ static void build_owners(const Scope *sc, StrList *owners)
         add_owner(owners, L"AllFilesystemObjects");
         add_owner(owners, sc->param);
         break;
+
+    /* A real path: merge exactly the keys Explorer would merge for that item.
+     * A file gets the generic file keys plus its extension / ProgID chain;
+     * a folder gets the folder keys (and the drive keys at a volume root). */
+    case SCOPE_TARGET: {
+        WCHAR ext[64], sfa[320];
+
+        if (scan_path_is_dir(sc->param)) {
+            add_owner(owners, L"AllFilesystemObjects");
+            add_owner(owners, L"Directory");
+            add_owner(owners, L"Folder");
+            if (path_is_drive_root(sc->param)) add_owner(owners, L"Drive");
+        } else {
+            add_owner(owners, L"*");
+            add_owner(owners, L"AllFilesystemObjects");
+            scan_target_ext(sc->param, ext, 64);
+            if (ext[0]) {
+                add_owner(owners, ext);
+                wfmt(sfa, 320, L"SystemFileAssociations\\%s", ext);
+                add_owner(owners, sfa);
+                scan_ext_progids(ext, owners);
+            }
+        }
+        break;
+    }
 
     case SCOPE_SEARCH: {
         StrList exts;
@@ -393,12 +452,18 @@ void scan_scope(EntryList *out, const Scope *sc)
 
     el_clear(out);
     sl_init(&owners);
-    build_owners(sc, &owners);
+    scan_scope_owners(sc, &owners);
 
     for (i = 0; i < owners.n; i++) scan_owner(out, owners.v[i]);
     sl_free(&owners);
 
-    if (sc->id == SCOPE_EXT) scan_openwith_list(out, sc->param);
+    if (sc->id == SCOPE_EXT) {
+        scan_openwith_list(out, sc->param);
+    } else if (sc->id == SCOPE_TARGET && !scan_path_is_dir(sc->param)) {
+        WCHAR ext[64];
+        scan_target_ext(sc->param, ext, 64);
+        if (ext[0]) scan_openwith_list(out, ext);
+    }
 
     el_sort(out);
 }

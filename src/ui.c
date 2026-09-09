@@ -1,10 +1,19 @@
-/* ui.c - the main window: scope tree, virtual list, detail pane, actions. */
+/* ui.c - the main window: scope tree, virtual list, detail pane, actions.
+ *
+ * Two ways to pick what you are editing:
+ *   1. browse the scope tree (by category, by file type, ...)
+ *   2. point at a real file or folder and see exactly what its context menu
+ *      will contain - this is the "why is my menu so full?" view.
+ */
 #include "util.h"
 #include "reg.h"
 #include "model.h"
 #include "scan.h"
 #include "act.h"
+#include "osver.h"
+#include "pick.h"
 #include <commctrl.h>
+#include <shellapi.h>
 
 #define IDC_TREE        1001
 #define IDC_LIST        1002
@@ -12,25 +21,26 @@
 #define IDC_SEARCH      1004
 #define IDC_STATUS      1005
 #define IDC_SEARCHLABEL 1006
+#define IDC_TARGET      1007
 
-#define IDC_BTN_REFRESH 1100
-#define IDC_BTN_DISABLE 1101
-#define IDC_BTN_ENABLE  1102
-#define IDC_BTN_BLOCK   1103
-#define IDC_BTN_DELETE  1104
-#define IDC_BTN_BACKUP  1105
-#define IDC_BTN_UNDO    1106
-#define IDC_BTN_CLASSIC 1107
+#define IDC_BTN_BASE    1100
+
+enum {
+    BTN_PICKFILE = 0, BTN_PICKDIR, BTN_REFRESH, BTN_DISABLE, BTN_ENABLE,
+    BTN_BLOCK, BTN_DELETE, BTN_BACKUP, BTN_UNDO, BTN_CLASSIC, BTN_COUNT
+};
+
+/* automation / testing hook: another process may push a target path in */
+#define RKM_CD_TARGET   0x524B4D31u   /* 'RKM1' */
 
 #define COL_NAME  0
 #define COL_KIND  1
 #define COL_STATE 2
 #define COL_HIVE  3
 #define COL_CMD   4
-#define COL_COUNT 5
 
-static HWND g_main, g_tree, g_list, g_detail, g_search, g_status, g_searchlabel;
-static HWND g_btn[8];
+static HWND g_main, g_tree, g_list, g_detail, g_search, g_status, g_searchlabel, g_targetlabel;
+static HWND g_btn[BTN_COUNT];
 static HFONT g_font;
 
 static EntryList g_entries;
@@ -38,10 +48,11 @@ static Scope     g_scope;
 static UINT     *g_vis;
 static UINT      g_vis_n, g_vis_cap;
 static WCHAR     g_filter[128];
+static WCHAR     g_target[SCOPE_PARAM];
 
 static Scope   **g_nodes;
 static UINT      g_nodes_n, g_nodes_cap;
-static HTREEITEM g_ext_root;
+static HTREEITEM g_ext_root, g_target_root;
 static BOOL      g_loading;
 
 /* ------------------------------------------------------------- helpers */
@@ -50,7 +61,7 @@ static Scope *node_alloc(UINT id, const WCHAR *param)
 {
     Scope *s = (Scope *)xzalloc(sizeof(Scope));
     s->id = id;
-    if (param) wcpy(s->param, 128, param);
+    if (param) wcpy(s->param, SCOPE_PARAM, param);
     if (g_nodes_n == g_nodes_cap) {
         g_nodes_cap = g_nodes_cap ? g_nodes_cap * 2 : 64;
         g_nodes = (Scope **)xrealloc(g_nodes, (size_t)g_nodes_cap * sizeof(Scope *));
@@ -83,18 +94,37 @@ static void set_status(const WCHAR *text)
     SetWindowTextW(g_status, text);
 }
 
+/* Which menu will the user actually see? */
+static const WCHAR *menu_mode_text(void)
+{
+    if (!os_is_win11()) return L"经典右键菜单";
+    return act_classic_menu_enabled() ? L"经典右键菜单" : L"Win11 新式菜单";
+}
+
 static void update_status(void)
 {
     UINT i, active = 0, off = 0;
-    WCHAR buf[256];
+    WCHAR buf[512];
 
     for (i = 0; i < g_entries.n; i++) {
         if (entry_is_active(g_entries.v[i])) active++; else off++;
     }
-    wfmt(buf, 256, L"共 %u 项（显示 %u 项）  启用 %u  已禁用/屏蔽 %u%s",
-         g_entries.n, g_vis_n, active, off,
+    wfmt(buf, 512, L"%s · %s   |   共 %u 项（显示 %u 项）  启用 %u  已禁用/屏蔽 %u%s",
+         os_label(), menu_mode_text(), g_entries.n, g_vis_n, active, off,
          g_filter[0] ? L"  [已过滤]" : L"");
     set_status(buf);
+}
+
+static void update_target_label(void)
+{
+    WCHAR buf[700];
+
+    if (g_scope.id != SCOPE_TARGET || !g_target[0])
+        wcpy(buf, 700, L"目标：未选择 — 点「选择文件…」「选择文件夹…」，或直接把文件拖进窗口");
+    else
+        wfmt(buf, 700, L"目标：%s    [%s]", g_target,
+             scan_path_is_dir(g_target) ? L"文件夹" : L"文件");
+    SetWindowTextW(g_targetlabel, buf);
 }
 
 /* --------------------------------------------------------- virtual list */
@@ -131,13 +161,51 @@ static Entry *entry_at_row(int row)
     return g_entries.v[g_vis[row]];
 }
 
+/* Nothing selected while a target is loaded: explain where the rows come from. */
+static void detail_target_summary(void)
+{
+    WCHAR buf[3200], line[600], ext[64];
+    StrList owners;
+    UINT i;
+
+    if (g_scope.id != SCOPE_TARGET || !g_target[0]) { SetWindowTextW(g_detail, L""); return; }
+
+    buf[0] = 0;
+    wfmt(line, 600, L"目标：%s\r\n类型：%s\r\n", g_target,
+         scan_path_is_dir(g_target) ? L"文件夹" : L"文件");
+    wcat(buf, 3200, line);
+
+    scan_target_ext(g_target, ext, 64);
+    if (ext[0]) { wfmt(line, 600, L"扩展名：%s\r\n", ext); wcat(buf, 3200, line); }
+
+    wcat(buf, 3200, L"\r\n资源管理器为这个目标合并的注册表来源（按顺序）：\r\n");
+    sl_init(&owners);
+    scan_scope_owners(&g_scope, &owners);
+    for (i = 0; i < owners.n; i++) {
+        wfmt(line, 600, L"    %s\r\n", owners.v[i]);
+        wcat(buf, 3200, line);
+    }
+    sl_free(&owners);
+
+    wfmt(line, 600, L"\r\n共 %u 项。选中一行即可查看详情并禁用 / 屏蔽。\r\n", g_entries.n);
+    wcat(buf, 3200, line);
+
+    if (os_is_win11() && !act_classic_menu_enabled()) {
+        wcat(buf, 3200,
+             L"\r\nWindows 11 提示：注册表里的静态项与 shellex 处理器只会出现在\r\n"
+             L"「显示更多选项」子菜单中。点「恢复经典菜单」可让它们回到主菜单。\r\n"
+             L"新式菜单里由应用包（MSIX）注册的项不在注册表中，本程序无法枚举。\r\n");
+    }
+    SetWindowTextW(g_detail, buf);
+}
+
 static void update_detail(void)
 {
     int sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
     Entry *e = entry_at_row(sel);
     WCHAR buf[3200], st[80], path[1200];
 
-    if (!e) { SetWindowTextW(g_detail, L""); return; }
+    if (!e) { detail_target_summary(); return; }
 
     state_text(e, st, 80);
     entry_fullpath(e, path, 1200);
@@ -147,6 +215,9 @@ static void update_detail(void)
     if (e->clsid[0])  { wcat(buf, 3200, L"CLSID: "); wcat(buf, 3200, e->clsid); wcat(buf, 3200, L"\r\n"); }
     if (e->target[0]) { wcat(buf, 3200, L"命令/文件: "); wcat(buf, 3200, e->target); wcat(buf, 3200, L"\r\n"); }
     if (e->cmdflags)  { WCHAR t[64]; wfmt(t, 64, L"CommandFlags: 0x%x\r\n", (unsigned)e->cmdflags); wcat(buf, 3200, t); }
+    if (os_is_win11() && !act_classic_menu_enabled() &&
+        (e->kind == KIND_VERB || e->kind == KIND_SHELLEX))
+        wcat(buf, 3200, L"Win11：该项出现在「显示更多选项」中。\r\n");
     SetWindowTextW(g_detail, buf);
 }
 
@@ -155,17 +226,31 @@ static void update_buttons(void)
     int sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
     Entry *e = entry_at_row(sel);
     BOOL have = (e != NULL);
+    BOOL w11 = os_is_win11();
 
-    EnableWindow(g_btn[1], have && e->kind == KIND_VERB && !(e->state & SB_LEGACYDISABLE));
-    EnableWindow(g_btn[2], have && e->kind == KIND_VERB &&  (e->state & SB_LEGACYDISABLE));
-    EnableWindow(g_btn[3], have && (e->clsid[0] != 0));
-    EnableWindow(g_btn[4], have && e->kind != KIND_OPENWITH && e->hive == HIVE_HKCU);
-    EnableWindow(g_btn[6], act_has_journal());
-    SetWindowTextW(g_btn[7], act_classic_menu_enabled()
-                   ? L"关闭经典菜单" : L"恢复经典菜单");
+    EnableWindow(g_btn[BTN_DISABLE], have && e->kind == KIND_VERB && !(e->state & SB_LEGACYDISABLE));
+    EnableWindow(g_btn[BTN_ENABLE],  have && e->kind == KIND_VERB &&  (e->state & SB_LEGACYDISABLE));
+    EnableWindow(g_btn[BTN_BLOCK],   have && (e->clsid[0] != 0));
+    EnableWindow(g_btn[BTN_DELETE],  have && e->kind != KIND_OPENWITH && e->hive == HIVE_HKCU);
+    EnableWindow(g_btn[BTN_UNDO],    act_has_journal());
+    EnableWindow(g_btn[BTN_CLASSIC], w11);
+    SetWindowTextW(g_btn[BTN_CLASSIC], !w11 ? L"经典菜单(不适用)"
+                     : act_classic_menu_enabled() ? L"关闭经典菜单" : L"恢复经典菜单");
 }
 
 /* ------------------------------------------------------------- scanning */
+
+/* An owner-data list keeps its selection across LVM_SETITEMCOUNT, so a reload
+ * would otherwise leave a stale row selected (and hide the target summary). */
+static void clear_list_selection(void)
+{
+    LVITEMW it;
+    memset(&it, 0, sizeof(it));
+    it.iItem = -1;
+    it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    it.state = 0;
+    SendMessageW(g_list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&it);
+}
 
 static void load_scope(const Scope *sc)
 {
@@ -180,7 +265,9 @@ static void load_scope(const Scope *sc)
     }
     g_loading = FALSE;
 
+    clear_list_selection();
     rebuild_visible();
+    update_target_label();
     update_detail();
     update_buttons();
     SetCursor(old);
@@ -197,12 +284,8 @@ static void fill_extensions(void)
     scan_list_extensions(&exts);
     sl_sort(&exts);
 
-    for (i = 0; i < exts.n; i++) {
-        WCHAR label[160];
-        wfmt(label, 160, L"%s  (%u)", exts.v[i], (unsigned)0);
-        wcpy(label, 160, exts.v[i]);
-        tree_add(g_ext_root, label, node_alloc(SCOPE_EXT, exts.v[i]));
-    }
+    for (i = 0; i < exts.n; i++)
+        tree_add(g_ext_root, exts.v[i], node_alloc(SCOPE_EXT, exts.v[i]));
     sl_free(&exts);
 }
 
@@ -210,6 +293,9 @@ static void build_tree(void)
 {
     SendMessageW(g_tree, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT);
     nodes_free();
+
+    g_target_root = tree_add(TVI_ROOT, L"已选目标（文件 / 文件夹）", node_alloc(0, NULL));
+    tree_add(g_target_root, L"点「选择文件…」或拖入文件", NULL);
 
     tree_add(TVI_ROOT, L"所有文件  (*)",        node_alloc(SCOPE_ALLFILES, NULL));
     tree_add(TVI_ROOT, L"所有文件与文件夹",      node_alloc(SCOPE_ALLFS, NULL));
@@ -227,6 +313,47 @@ static void build_tree(void)
     tree_add(TVI_ROOT, L"全部（较慢）", node_alloc(SCOPE_SEARCH, NULL));
 }
 
+/* --------------------------------------------------------- target picking */
+
+/* Point the whole window at one real path. */
+static void load_target(const WCHAR *path)
+{
+    HTREEITEM child;
+    Scope *sc;
+    WCHAR label[700];
+
+    if (!path || !*path) return;
+    wcpy(g_target, SCOPE_PARAM, path);
+
+    if (g_scope.id == SCOPE_TARGET && wequal_i(g_scope.param, path)) {
+        update_target_label();
+        load_scope(&g_scope);
+        return;
+    }
+
+    child = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)g_target_root);
+    if (child) SendMessageW(g_tree, TVM_DELETEITEM, 0, (LPARAM)child);
+
+    wfmt(label, 700, L"%s    (%s)", wbasename(path),
+         scan_path_is_dir(path) ? L"文件夹" : L"文件");
+    sc = node_alloc(SCOPE_TARGET, path);
+    child = tree_add(g_target_root, label, sc);
+
+    SendMessageW(g_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)g_target_root);
+    SendMessageW(g_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)child);   /* fires SELCHANGED */
+}
+
+static void do_pick(BOOL folder)
+{
+    WCHAR path[SCOPE_PARAM], err[256];
+
+    if (!pick_path(g_main, folder, path, SCOPE_PARAM, err, 256)) {
+        if (err[0]) MessageBoxW(g_main, err, L"选择失败", MB_OK | MB_ICONERROR);
+        return;
+    }
+    load_target(path);
+}
+
 /* --------------------------------------------------------------- actions */
 
 static UINT get_selected(UINT *idx, UINT max)
@@ -241,7 +368,7 @@ static UINT get_selected(UINT *idx, UINT max)
     return n;
 }
 
-static void do_action(int id)
+static void do_action(int btn)
 {
     UINT rows[512], n, k, done = 0;
     WCHAR err[512], first_err[512];
@@ -251,7 +378,7 @@ static void do_action(int id)
     n = get_selected(rows, 512);
     if (!n) { set_status(L"请先在列表中选择一项。"); return; }
 
-    if (id == IDC_BTN_DELETE) {
+    if (btn == BTN_DELETE) {
         if (MessageBoxW(g_main,
                 L"删除注册表项是不可逆的破坏性操作（虽然会自动备份）。\n\n"
                 L"通常「禁用」就够了，效果相同而且随时能还原。\n\n确定要删除吗？",
@@ -265,20 +392,18 @@ static void do_action(int id)
         err[0] = 0;
         if (!e) continue;
 
-        switch (id) {
-        case IDC_BTN_DISABLE: ok = act_disable(e, err, 512); break;
-        case IDC_BTN_ENABLE:  ok = act_enable(e, err, 512); break;
-        case IDC_BTN_BLOCK:   ok = act_block(e, !(e->state & SB_BLOCKED), err, 512); break;
-        case IDC_BTN_DELETE:  ok = act_delete(e, err, 512); break;
+        switch (btn) {
+        case BTN_DISABLE: ok = act_disable(e, err, 512); break;
+        case BTN_ENABLE:  ok = act_enable(e, err, 512); break;
+        case BTN_BLOCK:   ok = act_block(e, !(e->state & SB_BLOCKED), err, 512); break;
+        case BTN_DELETE:  ok = act_delete(e, err, 512); break;
         default: break;
         }
         if (ok) done++;
         else if (err[0] && !any_err) { any_err = TRUE; wcpy(first_err, 512, err); }
     }
 
-    if (any_err) {
-        MessageBoxW(g_main, first_err, L"操作未完成", MB_OK | MB_ICONWARNING);
-    }
+    if (any_err) MessageBoxW(g_main, first_err, L"操作未完成", MB_OK | MB_ICONWARNING);
     load_scope(&g_scope);
     if (!any_err && done) set_status(L"完成。");
 }
@@ -309,38 +434,50 @@ static void do_undo(void)
 static void do_classic(void)
 {
     BOOL on = act_classic_menu_enabled();
-    WCHAR err[256];
+    WCHAR err[256], msg[700];
+
+    if (!os_is_win11()) {
+        MessageBoxW(g_main,
+            L"当前系统不是 Windows 11，右键菜单本来就是经典样式，无需切换。",
+            L"经典右键菜单", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
 
     if (!act_set_classic_menu(!on, err, 256)) {
         MessageBoxW(g_main, err, L"错误", MB_OK | MB_ICONERROR);
         return;
     }
-    MessageBoxW(g_main,
-        on ? L"已恢复 Windows 11 默认的新式右键菜单。"
-           : L"已启用经典右键菜单。\n\n需要重启资源管理器才能生效。",
-        L"经典右键菜单", MB_OK | MB_ICONINFORMATION);
+    wfmt(msg, 700, L"%s\n\n%s",
+         on ? L"已恢复 Windows 11 默认的新式右键菜单。"
+            : L"已启用经典右键菜单。",
+         on ? L"注册表里的项会重新回到「显示更多选项」里。"
+            : L"需要重启资源管理器才能生效；生效后所有注册表项会直接出现在主菜单中。");
+    MessageBoxW(g_main, msg, L"经典右键菜单", MB_OK | MB_ICONINFORMATION);
 
     if (MessageBoxW(g_main, L"现在重启资源管理器以立即生效？\n（任务栏会闪一下）",
                     L"重启资源管理器", MB_YESNO | MB_ICONQUESTION) == IDYES)
         act_restart_explorer();
     update_buttons();
+    update_status();
+    update_detail();
 }
 
 /* ------------------------------------------------------------- window */
 
+static const int g_bw[BTN_COUNT] = { 96, 104, 56, 56, 56, 62, 56, 56, 56, 100 };
+
 static void layout_children(int w, int h)
 {
-    int pad = 8, top = 42, bottom = 150, statusH = 20;
-    int treeW = 270;
-    int bx = pad, i;
-    static const int bw[8] = { 70, 70, 70, 78, 70, 70, 70, 110 };
+    int pad = 8, top = 68, bottom = 150, statusH = 20;
+    int treeW = 270, bx = pad, i;
 
-    for (i = 0; i < 8; i++) {
-        MoveWindow(g_btn[i], bx, 8, bw[i], 27, TRUE);
-        bx += bw[i] + 4;
+    for (i = 0; i < BTN_COUNT; i++) {
+        MoveWindow(g_btn[i], bx, 8, g_bw[i], 27, TRUE);
+        bx += g_bw[i] + 4;
     }
-    MoveWindow(g_searchlabel, w - pad - 240, 14, 48, 20, TRUE);
-    MoveWindow(g_search, w - pad - 190, 9, 190, 25, TRUE);
+    MoveWindow(g_targetlabel, pad, 42, w - 2 * pad - 250, 20, TRUE);
+    MoveWindow(g_searchlabel, w - pad - 240, 44, 48, 20, TRUE);
+    MoveWindow(g_search, w - pad - 190, 40, 190, 24, TRUE);
 
     MoveWindow(g_tree, pad, top, treeW, h - top - bottom, TRUE);
     MoveWindow(g_list, pad + treeW + pad, top, w - 2 * pad - treeW - pad, h - top - bottom, TRUE);
@@ -350,8 +487,10 @@ static void layout_children(int w, int h)
 
 static void create_controls(HWND parent)
 {
-    static const WCHAR *labels[8] = { L"刷新", L"禁用", L"启用", L"屏蔽",
-                                      L"删除", L"备份", L"撤销", L"经典菜单" };
+    static const WCHAR *labels[BTN_COUNT] = {
+        L"选择文件…", L"选择文件夹…", L"刷新", L"禁用", L"启用",
+        L"屏蔽", L"删除", L"备份", L"撤销", L"经典菜单"
+    };
     LVCOLUMNW col;
     DWORD exstyle;
     int i;
@@ -379,6 +518,10 @@ static void create_controls(HWND parent)
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
         0, 0, 0, 0, parent, (HMENU)IDC_DETAIL, NULL, NULL);
 
+    g_targetlabel = CreateWindowExW(0, WC_STATICW, L"",
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_PATHELLIPSIS,
+        0, 0, 0, 0, parent, (HMENU)IDC_TARGET, NULL, NULL);
+
     g_searchlabel = CreateWindowExW(0, WC_STATICW, L"搜索:",
         WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, parent, (HMENU)IDC_SEARCHLABEL, NULL, NULL);
 
@@ -391,18 +534,19 @@ static void create_controls(HWND parent)
         WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
         0, 0, 0, 0, parent, (HMENU)IDC_STATUS, NULL, NULL);
 
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < BTN_COUNT; i++) {
         g_btn[i] = CreateWindowExW(0, WC_BUTTONW, labels[i],
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            0, 0, 0, 0, parent, (HMENU)(INT_PTR)(IDC_BTN_REFRESH + i), NULL, NULL);
+            0, 0, 0, 0, parent, (HMENU)(INT_PTR)(IDC_BTN_BASE + i), NULL, NULL);
     }
 
     {
-        HWND all[] = { g_tree, g_list, g_detail, g_search, g_status, g_searchlabel };
+        HWND all[] = { g_tree, g_list, g_detail, g_search, g_status, g_searchlabel,
+                       g_targetlabel };
         UINT k;
         for (k = 0; k < sizeof(all) / sizeof(all[0]); k++)
             SendMessageW(all[k], WM_SETFONT, (WPARAM)g_font, TRUE);
-        for (k = 0; k < 8; k++)
+        for (k = 0; k < BTN_COUNT; k++)
             SendMessageW(g_btn[k], WM_SETFONT, (WPARAM)g_font, TRUE);
     }
 }
@@ -414,6 +558,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* g_main is not assigned yet during WM_CREATE: use the real parent. */
         create_controls(hwnd);
         build_tree();
+        DragAcceptFiles(hwnd, TRUE);
         return 0;
 
     case WM_SIZE:
@@ -427,6 +572,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    /* Drag a file or folder from Explorer onto the window. */
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)wp;
+        WCHAR path[SCOPE_PARAM];
+        if (DragQueryFileW(hd, 0, path, SCOPE_PARAM)) load_target(path);
+        DragFinish(hd);
+        return 0;
+    }
+
+    /* Automation hook: another process can push a target path in. */
+    case WM_COPYDATA: {
+        COPYDATASTRUCT *cd = (COPYDATASTRUCT *)lp;
+        if (cd && cd->dwData == RKM_CD_TARGET && cd->lpData &&
+            cd->cbData >= sizeof(WCHAR)) {
+            WCHAR path[SCOPE_PARAM];
+            size_t n = (size_t)cd->cbData / sizeof(WCHAR);
+            if (n >= SCOPE_PARAM) n = SCOPE_PARAM - 1;
+            memcpy(path, cd->lpData, n * sizeof(WCHAR));
+            path[n] = 0;
+            load_target(path);
+        }
+        return TRUE;
+    }
+
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (id == IDC_SEARCH && HIWORD(wp) == EN_CHANGE) {
@@ -434,16 +603,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             rebuild_visible();
             return 0;
         }
-        if (id >= IDC_BTN_REFRESH && id <= IDC_BTN_CLASSIC) {
-            switch (id) {
-            case IDC_BTN_REFRESH: load_scope(&g_scope); break;
-            case IDC_BTN_DISABLE:
-            case IDC_BTN_ENABLE:
-            case IDC_BTN_BLOCK:
-            case IDC_BTN_DELETE:  do_action(id); break;
-            case IDC_BTN_BACKUP:  do_backup(); break;
-            case IDC_BTN_UNDO:    do_undo(); break;
-            case IDC_BTN_CLASSIC: do_classic(); break;
+        if (id >= IDC_BTN_BASE && id < IDC_BTN_BASE + BTN_COUNT) {
+            switch (id - IDC_BTN_BASE) {
+            case BTN_PICKFILE: do_pick(FALSE); break;
+            case BTN_PICKDIR:  do_pick(TRUE); break;
+            case BTN_REFRESH:  load_scope(&g_scope); break;
+            case BTN_DISABLE:
+            case BTN_ENABLE:
+            case BTN_BLOCK:
+            case BTN_DELETE:   do_action(id - IDC_BTN_BASE); break;
+            case BTN_BACKUP:   do_backup(); break;
+            case BTN_UNDO:     do_undo(); break;
+            case BTN_CLASSIC:  do_classic(); break;
             default: break;
             }
             return 0;
@@ -516,15 +687,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return CDRF_DODEFAULT;
             }
 
-            case NM_DBLCLK:
-                if (entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
-                                                   (WPARAM)-1, LVNI_SELECTED))) {
-                    Entry *e = entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
-                                                              (WPARAM)-1, LVNI_SELECTED));
-                    if (e && e->kind == KIND_VERB)
-                        do_action((e->state & SB_LEGACYDISABLE) ? IDC_BTN_ENABLE : IDC_BTN_DISABLE);
-                }
+            case NM_DBLCLK: {
+                Entry *e = entry_at_row((int)SendMessageW(g_list, LVM_GETNEXTITEM,
+                                                          (WPARAM)-1, LVNI_SELECTED));
+                if (e && e->kind == KIND_VERB)
+                    do_action((e->state & SB_LEGACYDISABLE) ? BTN_ENABLE : BTN_DISABLE);
                 return 0;
+            }
             default: break;
             }
             return 0;
@@ -575,6 +744,7 @@ int ui_run(HINSTANCE inst, int show)
     el_init(&g_entries);
     g_vis = NULL; g_vis_n = 0; g_vis_cap = 0;
     g_filter[0] = 0;
+    g_target[0] = 0;
     g_scope.id = SCOPE_ALLFILES;
 
     rc.left = 0; rc.top = 0; rc.right = w; rc.bottom = h;
@@ -591,9 +761,10 @@ int ui_run(HINSTANCE inst, int show)
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
 
-    /* select the first scope so the user sees data immediately */
+    /* Land on 所有文件 (*) - the first root is the empty "已选目标" placeholder. */
     {
         HTREEITEM first = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_ROOT, 0);
+        if (first) first = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)first);
         if (first) {
             SendMessageW(g_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)first);
             load_scope(&g_scope);

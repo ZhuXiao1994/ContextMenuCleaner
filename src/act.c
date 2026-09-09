@@ -278,7 +278,24 @@ BOOL act_backup(const EntryList *list, const Scope *sc, WCHAR *out_path, size_t 
 
     act_backup_dir(dir, MAX_PATH);
     now_compact(stamp, 32);
-    wfmt(path, MAX_PATH, L"%s\\scope-%u-%s.reg", dir, (unsigned)sc->id, stamp);
+    if (sc->id == SCOPE_TARGET) {
+        /* Name the file after the picked target's extension so it is findable. */
+        WCHAR ext[64], safe[64];
+        UINT k = 0, j;
+        scan_target_ext(sc->param, ext, 64);
+        for (j = 0; ext[j] && k + 1 < 64; j++) {
+            WCHAR c = ext[j];
+            if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') ||
+                  (c >= L'A' && c <= L'Z')))
+                continue;
+            safe[k++] = c;
+        }
+        safe[k] = 0;
+        if (!k) wcpy(safe, 64, L"target");
+        wfmt(path, MAX_PATH, L"%s\\target-%s-%s.reg", dir, safe, stamp);
+    } else {
+        wfmt(path, MAX_PATH, L"%s\\scope-%u-%s.reg", dir, (unsigned)sc->id, stamp);
+    }
 
     if (!buf_save(&b, path)) { buf_free(&b); return FALSE; }
     buf_free(&b);

@@ -8,6 +8,7 @@
 #include "model.h"
 #include "scan.h"
 #include "act.h"
+#include "osver.h"
 
 int ui_run(HINSTANCE inst, int show);
 
@@ -46,16 +47,21 @@ static BOOL parse_query(const WCHAR *q, Scope *sc)
 
     if (wstartswith_i(q, L"ext:")) {
         sc->id = SCOPE_EXT;
-        wcpy(sc->param, 128, q + 4);
+        wcpy(sc->param, SCOPE_PARAM, q + 4);
         if (sc->param[0] != L'.') {
-            memmove(sc->param + 1, sc->param, 127 * sizeof(WCHAR));
+            memmove(sc->param + 1, sc->param, (SCOPE_PARAM - 2) * sizeof(WCHAR));
             sc->param[0] = L'.';
         }
         return TRUE;
     }
     if (wstartswith_i(q, L"progid:")) {
         sc->id = SCOPE_PROGID;
-        wcpy(sc->param, 128, q + 7);
+        wcpy(sc->param, SCOPE_PARAM, q + 7);
+        return TRUE;
+    }
+    if (wstartswith_i(q, L"target:")) {
+        sc->id = SCOPE_TARGET;
+        wcpy(sc->param, SCOPE_PARAM, q + 7);
         return TRUE;
     }
     for (i = 0; i < (int)(sizeof(fixed) / sizeof(fixed[0])); i++) {
@@ -69,12 +75,31 @@ static void dump_entries(const WCHAR *path, const Scope *sc, EntryList *list)
     Buf b;
     UINT i;
     WCHAR line[1400];
+    StrList owners;
 
     buf_init(&b);
     wfmt(line, 1400, L"# scope: %s", scope_label(sc->id));
     if (sc->param[0]) { wcat(line, 1400, L" "); wcat(line, 1400, sc->param); }
     wcat(line, 1400, L"\r\n");
     buf_addw(&b, line);
+
+    wfmt(line, 1400, L"# os: %s  win11=%u  classic-menu=%u\r\n",
+         os_label(), (unsigned)os_is_win11(), (unsigned)act_classic_menu_enabled());
+    buf_addw(&b, line);
+
+    /* For a picked target, show exactly which registry roots get merged. */
+    sl_init(&owners);
+    scan_scope_owners(sc, &owners);
+    if (owners.n) {
+        wcpy(line, 1400, L"# merge:");
+        for (i = 0; i < owners.n; i++) {
+            wcat(line, 1400, L" ");
+            wcat(line, 1400, owners.v[i]);
+        }
+        wcat(line, 1400, L"\r\n");
+        buf_addw(&b, line);
+    }
+    sl_free(&owners);
 
     wfmt(line, 1400, L"# entries: %u\r\n\r\n", list->n);
     buf_addw(&b, line);
@@ -287,6 +312,74 @@ static int run_selftest(const WCHAR *outfile)
             if (hk) RegCloseKey(hk);
             CHECK(!reg_key_exists(HIVE_HKCU, rel), L"HKCU shadow key removed on re-enable");
         }
+    }
+
+    /* --- OS generation detection -------------------------------------- */
+    {
+        DWORD bd = os_build();
+        CHECK(bd == 0 || (bd >= 2600 && bd < 200000), L"os_build looks like a real build number");
+        CHECK(os_is_win11() == (bd >= 22000), L"os_is_win11 agrees with the build number");
+        wfmt(line, 900, L"INFO  %s  win11=%u  classic-menu=%u\r\n",
+             os_label(), (unsigned)os_is_win11(), (unsigned)act_classic_menu_enabled());
+        buf_addw(&b, line);
+    }
+
+    /* --- target scan: point at a real file and get its real menu ------- */
+    {
+        WCHAR tmpdir[MAX_PATH], file[MAX_PATH], ext[64];
+        Scope tsc;
+        HANDLE hf;
+
+        reg_del_key(HIVE_HKCU, L".rkmselftest");
+        reg_del_key(HIVE_HKCU, L"RkmSelfTest.ProgID");
+        reg_del_key(HIVE_HKCU, L"Directory\\shell\\RkmDirSelfTest");
+
+        reg_set_str(HIVE_HKCU, L"*\\shell\\RkmSelfTest", NULL, L"自检项");
+        CHECK(reg_set_str(HIVE_HKCU, L"Directory\\shell\\RkmDirSelfTest", NULL, L"目录自检项"),
+              L"create a folder-only verb");
+        CHECK(reg_set_str(HIVE_HKCU, L".rkmselftest\\shell\\RkmExtVerb", NULL, L"扩展名项"),
+              L"create an extension-level verb");
+        CHECK(reg_set_str(HIVE_HKCU, L"RkmSelfTest.ProgID\\shell\\RkmTargetVerb", NULL, L"目标项"),
+              L"create a ProgID-level verb");
+        CHECK(reg_set_str(HIVE_HKCU, L".rkmselftest", NULL, L"RkmSelfTest.ProgID"),
+              L"create the extension -> ProgID mapping");
+
+        GetTempPathW(MAX_PATH, tmpdir);
+        wfmt(file, MAX_PATH, L"%s\\rkm-selftest.rkmselftest", tmpdir);
+        hf = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, L"create a temp file for the target scan");
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+
+        scan_target_ext(file, ext, 64);
+        CHECK(wequal_i(ext, L".rkmselftest"), L"target extension parsed from the path");
+        CHECK(!scan_path_is_dir(file), L"a file is not reported as a directory");
+        CHECK(scan_path_is_dir(tmpdir), L"a directory is reported as a directory");
+
+        memset(&tsc, 0, sizeof(tsc));
+        tsc.id = SCOPE_TARGET;
+        wcpy(tsc.param, SCOPE_PARAM, file);
+        scan_scope(&list, &tsc);
+        CHECK(el_find(&list, KIND_VERB, L"*", L"RkmSelfTest") != NULL,
+              L"target scan merges the generic * verbs");
+        CHECK(el_find(&list, KIND_VERB, L".rkmselftest", L"RkmExtVerb") != NULL,
+              L"target scan merges the extension's own verbs");
+        CHECK(el_find(&list, KIND_VERB, L"RkmSelfTest.ProgID", L"RkmTargetVerb") != NULL,
+              L"target scan resolves the file's ProgID verbs");
+        CHECK(el_find(&list, KIND_VERB, L"Directory", L"RkmDirSelfTest") == NULL,
+              L"folder-only verbs stay out of a file's menu");
+
+        wcpy(tsc.param, SCOPE_PARAM, tmpdir);
+        scan_scope(&list, &tsc);
+        CHECK(el_find(&list, KIND_VERB, L"Directory", L"RkmDirSelfTest") != NULL,
+              L"target scan finds folder verbs for a directory");
+        CHECK(el_find(&list, KIND_VERB, L"*", L"RkmSelfTest") == NULL,
+              L"file-only verbs stay out of a folder's menu");
+
+        DeleteFileW(file);
+        reg_del_key(HIVE_HKCU, L".rkmselftest");
+        reg_del_key(HIVE_HKCU, L"RkmSelfTest.ProgID");
+        reg_del_key(HIVE_HKCU, L"Directory\\shell\\RkmDirSelfTest");
     }
 
 cleanup:

@@ -1,6 +1,6 @@
 # tools/verify-ui.ps1 - functional check of the live GUI without a human looking
 # at it. Launches the app, inspects the real window/controls, drives the search
-# box, and asserts the list reacts.
+# box, pushes a target path in through WM_COPYDATA, and asserts the list reacts.
 #
 # Usage: pwsh -File tools/verify-ui.ps1
 
@@ -28,12 +28,20 @@ public class Probe {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")]
     static extern IntPtr SendMessageBuf(IntPtr h, int msg, IntPtr wp, StringBuilder lp);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll", EntryPoint="GetDlgCtrlID")] static extern int GetId(IntPtr h);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")]
+    static extern IntPtr SendMessageCD(IntPtr h, int msg, IntPtr wp, ref COPYDATASTRUCT lp);
 
     public const int WM_GETTEXT = 0x000D;
     public const int WM_SETTEXT = 0x000C;
+    public const int WM_COPYDATA = 0x004A;
     public const int LVM_GETITEMCOUNT = 0x1004;
     public const int TVM_GETCOUNT = 0x1105;
+    public const int RKM_CD_TARGET = 0x524B4D31;
 
     public class Info { public IntPtr H; public string Cls; public string Text; public int Id; public bool Visible; }
 
@@ -53,11 +61,21 @@ public class Probe {
     public static int Msg(IntPtr h, int m) { return (int)(long)SendMessage(h, m, IntPtr.Zero, IntPtr.Zero); }
     public static IntPtr MsgLP(IntPtr h, int m, IntPtr w, IntPtr l) { return SendMessage(h, m, w, l); }
     public static void SetText(IntPtr h, string s) { SendMessageStr(h, WM_SETTEXT, IntPtr.Zero, s); }
+    public static bool Enabled(IntPtr h) { return IsWindowEnabled(h); }
     // GetWindowText cannot read a control owned by another process; WM_GETTEXT is marshalled.
     public static string Text(IntPtr h) {
         var sb = new StringBuilder(4096);
         SendMessageBuf(h, WM_GETTEXT, (IntPtr)4096, sb);
         return sb.ToString();
+    }
+    // WM_COPYDATA is marshalled by the OS, so this drives the target view from here.
+    public static void SendTarget(IntPtr h, string path) {
+        byte[] bytes = Encoding.Unicode.GetBytes(path + "\0");
+        IntPtr p = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, p, bytes.Length);
+        var cd = new COPYDATASTRUCT { dwData = (IntPtr)RKM_CD_TARGET, cbData = bytes.Length, lpData = p };
+        SendMessageCD(h, WM_COPYDATA, IntPtr.Zero, ref cd);
+        Marshal.FreeHGlobal(p);
     }
 }
 '@
@@ -86,7 +104,7 @@ $classes = $kids | ForEach-Object { $_.Cls }
 Check ($classes -contains 'SysTreeView32') 'scope TreeView exists'
 Check ($classes -contains 'SysListView32') 'entry ListView exists'
 Check ($classes -contains 'Edit')          'Edit controls exist (search + detail)'
-Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 8) '8 action buttons exist'
+Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 10) '10 action buttons exist'
 Check ($classes -contains 'Static')        'status/static labels exist'
 
 $tree = ($kids | Where-Object { $_.Cls -eq 'SysTreeView32' } | Select-Object -First 1).H
@@ -94,20 +112,30 @@ $list = ($kids | Where-Object { $_.Cls -eq 'SysListView32' } | Select-Object -Fi
 $edits = $kids | Where-Object { $_.Cls -eq 'Edit' }
 $search = ($edits | Where-Object { $_.Id -eq 1004 } | Select-Object -First 1).H
 $detail = ($edits | Where-Object { $_.Id -eq 1003 } | Select-Object -First 1).H
+$targetlabel = ($kids | Where-Object { $_.Id -eq 1007 } | Select-Object -First 1).H
 
 $treeCount = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
 $listCount = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 Write-Host "tree items: $treeCount   list rows: $listCount"
-Check ($treeCount -ge 11) 'scope tree populated'
+Check ($treeCount -ge 12) 'scope tree populated'
 Check ($listCount -gt 0)  'list populated for the default scope'
+Check ($targetlabel -ne [IntPtr]::Zero -and $targetlabel -ne $null) 'target label control exists'
 
 # button labels
 $btns = $kids | Where-Object { $_.Cls -eq 'Button' } | Sort-Object Id
 $labels = ($btns | ForEach-Object { $_.Text }) -join ','
 Write-Host "buttons: $labels"
+Check ($labels -match '选择文件' -and $labels -match '选择文件夹') 'file/folder pick buttons present'
 Check ($labels -match '刷新') 'refresh button labelled'
 Check ($labels -match '禁用' -and $labels -match '启用') 'disable/enable buttons labelled'
 Check ($labels -match '经典菜单') 'win11 classic-menu button present'
+
+# the classic-menu button must only be live on Windows 11 (build >= 22000)
+$build = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
+$classic = $btns | Where-Object { $_.Id -eq 1109 } | Select-Object -First 1   # IDC_BTN_BASE + BTN_CLASSIC
+$wantEnabled = $build -ge 22000
+Write-Host "windows build: $build  classic button enabled: $([Probe]::Enabled($classic.H))"
+Check ([Probe]::Enabled($classic.H) -eq $wantEnabled) 'classic-menu button gated on the OS generation'
 
 # drive the search box and confirm the virtual list reacts
 [Probe]::SetText($search, 'zzz-no-such-entry-zzz')
@@ -121,6 +149,35 @@ Start-Sleep -Milliseconds 800
 $restored = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 Write-Host "rows after clearing filter: $restored"
 Check ($restored -eq $listCount) 'clearing the filter restores all rows'
+
+# ---- target mode: push a real file, then a real folder ------------------
+[Probe]::SendTarget($main, (Resolve-Path $Exe).Path)
+Start-Sleep -Milliseconds 2500
+$fileRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+$tlabel = [Probe]::Text($targetlabel)
+$dtxt = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+Write-Host "file target rows: $fileRows"
+Write-Host "target label: $($tlabel.Substring(0, [Math]::Min(140, $tlabel.Length)))"
+Check ($fileRows -gt 0) 'file target populates the list'
+Check ($tlabel -match 'RightKeyManager\.exe') 'target label shows the picked file'
+Check ($tlabel -match '文件') 'target label reports the item kind'
+Check ($dtxt -match '合并的注册表来源') 'detail pane explains the merged registry sources'
+Check ($dtxt -match '目标：') 'detail summary shows the target'
+
+[Probe]::SendTarget($main, $env:WINDIR)
+Start-Sleep -Milliseconds 2500
+$dirRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+$tlabel2 = [Probe]::Text($targetlabel)
+Write-Host "folder target rows: $dirRows"
+Check ($dirRows -gt 0) 'folder target populates the list'
+Check ($tlabel2 -match '文件夹') 'target label reports a folder'
+
+# the picked target must show up as a selected child of the first root (已选目标).
+# TVGN_ROOT=0, TVGN_PARENT=3, TVGN_CARET=9.
+$root0 = [Probe]::MsgLP($tree, 0x110A, [IntPtr]0, [IntPtr]0)
+$caret = [Probe]::MsgLP($tree, 0x110A, [IntPtr]9, [IntPtr]0)
+$parent = [Probe]::MsgLP($tree, 0x110A, [IntPtr]3, $caret)
+Check ($caret -ne [IntPtr]::Zero -and $parent -eq $root0) 'picked target is selected under 已选目标'
 
 # The detail pane fills in on selection. LVM_* messages that carry pointers are
 # NOT marshalled across processes, and a blocking SendMessage(WM_LBUTTONDOWN)
@@ -146,22 +203,23 @@ Write-Host "detail pane: $($dtxt.Substring(0, [Math]::Min(200, $dtxt.Length)))"
 Check ($dtxt -match '路径:') 'detail pane shows the registry path on selection'
 
 # lazy loading: expanding the "文件类型" node must enumerate extensions on demand.
+# Expand every root - only the extension node has a large child list, so this
+# stays correct no matter how the tree is reordered.
 # TVM_GETNEXTITEM passes an opaque item handle back to the same window, so it is
 # safe across processes; TVGN_ROOT=0, TVGN_NEXT=1, TVM_EXPAND=0x1102, TVE_EXPAND=2.
 $item = [Probe]::MsgLP($tree, 0x110A, [IntPtr]0, [IntPtr]0)
 $roots = @()
-while ($item -ne [IntPtr]::Zero -and $roots.Count -lt 20) {
+while ($item -ne [IntPtr]::Zero -and $roots.Count -lt 40) {
     $roots += $item
     $item = [Probe]::MsgLP($tree, 0x110A, [IntPtr]1, $item)   # wParam=flag, lParam=item
 }
 Write-Host "root scope nodes: $($roots.Count)"
+Check ($roots.Count -ge 12) 'all scope roots present'
 $before = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
-if ($roots.Count -ge 10) {
-    [void][Probe]::MsgLP($tree, 0x1102, [IntPtr]2, $roots[9])   # expand 文件类型
-    Start-Sleep -Milliseconds 2500
-}
+foreach ($r in $roots) { [void][Probe]::MsgLP($tree, 0x1102, [IntPtr]2, $r) }
+Start-Sleep -Milliseconds 3000
 $after = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
-Write-Host "tree items before/after expanding 文件类型: $before -> $after"
+Write-Host "tree items before/after expanding every root: $before -> $after"
 Check ($after -gt $before + 5) 'lazy extension list loads on expand'
 
 $proc.Kill()

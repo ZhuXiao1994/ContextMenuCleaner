@@ -68,7 +68,7 @@ $ldflags = @(
     '-s'
 )
 
-$libs = @('-lkernel32', '-luser32', '-ladvapi32', '-lcomctl32', '-lshell32', '-lshlwapi', '-lgdi32', '-lole32', '-lgcc')
+$libs = @('-lkernel32', '-luser32', '-ladvapi32', '-lcomctl32', '-lshell32', '-lshlwapi', '-lgdi32', '-lole32', '-luuid', '-lgcc')
 
 $sources = Get-ChildItem (Join-Path $root 'src\*.c') | ForEach-Object { $_.FullName }
 
