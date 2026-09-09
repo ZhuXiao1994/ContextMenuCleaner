@@ -73,12 +73,33 @@ public class Probe {
     public const int BM_GETCHECK = 0x00F0;
     public static void SetText(IntPtr h, string s) { SendMessageStr(h, WM_SETTEXT, IntPtr.Zero, s); }
     public static bool Enabled(IntPtr h) { return IsWindowEnabled(h); }
-    // GetWindowText cannot read a control owned by another process; WM_GETTEXT is marshalled.
-    public static string Text(IntPtr h) {
-        var sb = new StringBuilder(4096);
-        SendMessageBuf(h, WM_GETTEXT, (IntPtr)4096, sb);
+
+    // ---- timed calls: a probe must fail, never hang, if the app ever blocks --
+    public const uint SMTO_ABORTIFHUNG = 2;
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr wp, IntPtr lp,
+                                            uint flags, uint timeout, out IntPtr res);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeoutBuf(IntPtr h, int msg, IntPtr wp, StringBuilder lp,
+                                               uint flags, uint timeout, out IntPtr res);
+
+    // True when the UI thread picks the message up within ms - i.e. it is running
+    // its message loop instead of sitting in a blocking wait.
+    public static bool Responds(IntPtr h, uint ms) {
+        IntPtr r;
+        return SendMessageTimeout(h, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero,
+                                  SMTO_ABORTIFHUNG, ms, out r) != IntPtr.Zero;
+    }
+    // Returns null when the app did not answer in time (busy or hung).
+    public static string TextTimed(IntPtr h, uint ms) {
+        var sb = new StringBuilder(4096); IntPtr r;
+        if (SendMessageTimeoutBuf(h, WM_GETTEXT, (IntPtr)4096, sb,
+                                  SMTO_ABORTIFHUNG, ms, out r) == IntPtr.Zero) return null;
         return sb.ToString();
     }
+
+    // GetWindowText cannot read a control owned by another process; WM_GETTEXT is marshalled.
+    public static string Text(IntPtr h) { return TextTimed(h, 5000) ?? ""; }
     // WM_COPYDATA is marshalled by the OS, so this drives the target view from here.
     public static void SendTarget(IntPtr h, string path) {
         byte[] bytes = Encoding.Unicode.GetBytes(path + "\0");
@@ -139,7 +160,36 @@ function Check([bool]$cond, [string]$label) {
     else       { Write-Host "  FAIL  $label" -ForegroundColor Red; $script:fail++ }
 }
 
-Get-Process RightKeyManager -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
+# The menu is built by worker processes in the background, so the probe has to
+# wait for the app to leave the loading state instead of sleeping a fixed time.
+# It returns as soon as the status bar stops saying 正在; a registry-only reload
+# never says it, and the 3 s grace covers a click that has not been processed yet.
+function Wait-Load([int]$timeoutSec = 120) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $seen = $false
+    while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
+        $s = [Probe]::TextTimed($statuslabel, 1500)
+        if ($null -eq $s)      { $seen = $true }   # app busy answering: still loading
+        elseif ($s -match '正在') { $seen = $true }
+        elseif ($seen)         { return $true }
+        elseif ($sw.Elapsed.TotalSeconds -gt 3) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
+# Kill any leftover instance - including a menu worker a previous run left behind
+# - and wait until it is really gone: killing a process that is still exiting
+# throws, and that used to abort the whole probe. A process with no threads left
+# is a kernel zombie the host still holds a handle to; it has no window and no
+# code, so it is skipped rather than waited for.
+for ($i = 0; $i -lt 40; $i++) {
+    $left = @(Get-Process RightKeyManager -ErrorAction SilentlyContinue |
+              Where-Object { $_.Threads.Count -gt 0 })
+    if ($left.Count -eq 0) { break }
+    foreach ($p in $left) { try { $p.Kill() } catch { } }
+    Start-Sleep -Milliseconds 250
+}
 Start-Sleep -Milliseconds 500
 
 # The mode is remembered in %LOCALAPPDATA%\RightKeyManager\ui.txt; drop it so the
@@ -227,8 +277,28 @@ Write-Host "windows build: $build  classic button enabled: $([Probe]::Enabled($c
 Check ([Probe]::Enabled($classic.H) -eq $wantEnabled) 'classic-menu button gated on the OS generation'
 
 # ---- target mode: push a real file, then a real folder ------------------
+# The menu is built by worker processes (menu dump, then handler attribution,
+# retried past a crashing handler). The push must return immediately, the window
+# must stay responsive, and the list must come back on its own when it is done.
+$push = [Diagnostics.Stopwatch]::StartNew()
 [Probe]::SendTarget($main, (Resolve-Path $Exe).Path)
-Start-Sleep -Milliseconds 5000
+$push.Stop()
+Write-Host ("SendTarget returned in {0:N2}s" -f $push.Elapsed.TotalSeconds)
+Check ($push.Elapsed.TotalSeconds -lt 3) 'pushing a target returns without waiting for the menu'
+
+Start-Sleep -Milliseconds 700
+$loadStat = [Probe]::TextTimed($statuslabel, 1000)
+Write-Host "loading status: $($loadStat.Substring(0, [Math]::Min(140, $loadStat.Length)))"
+Check ($loadStat -match '正在') 'a target starts a background load and says so'
+Check (-not [Probe]::Visible($list)) 'the loading panel covers the list while the menu is built'
+Check ([Probe]::Responds($main, 400)) 'the UI thread keeps answering while the menu is built'
+
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$idle = Wait-Load 120
+Write-Host ("background load took {0:N1}s (finished={1})" -f $sw.Elapsed.TotalSeconds, $idle)
+Check $idle 'the background load finishes and clears the loading state'
+Check ([Probe]::Visible($list)) 'the list is visible again once the load is done'
+
 $fileRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 $tlabel = [Probe]::Text($targetlabel)
 $dtxt = ([Probe]::Text($detail) -replace "`r`n", ' | ')
@@ -300,6 +370,13 @@ if ($subIdx -ge 0) {
     # LVM_GETITEMSPACING does not report the real row pitch, so calibrate it by
     # clicking: find the exact y where row 1 and row 2 start, and the difference
     # is the pitch. Doing it from real clicks keeps this correct under any DPI.
+    # Row 0 must be at the top first, otherwise every probe y selects a later row
+    # and the search has nothing to bracket.
+    [void][Probe]::MsgLP($list, 0x1013, [IntPtr]0, [IntPtr]0)   # LVM_ENSUREVISIBLE row 0
+    Start-Sleep -Milliseconds 400
+    $top0 = [int][Probe]::Msg($list, 0x1027)                    # LVM_GETTOPINDEX
+    Check ($top0 -eq 0) 'list is at the top before calibrating row geometry'
+
     function Select-AtY([IntPtr]$h, [int]$y) {
         [Click]::Row($h, 40, $y)
         Start-Sleep -Milliseconds 200
@@ -316,6 +393,8 @@ if ($subIdx -ge 0) {
     $b2 = FirstYOfRow $list 2 ($b1 + 1) ($b1 + 200)
     $cy = $b2 - $b1
     Write-Host "row 1 starts at y=$b1, row 2 at y=$b2, pitch=$cy"
+    Write-Host ("calibration samples: " + (($b1, ($b1 + 1), ($b1 + $cy), ($b1 + 2 * $cy)) |
+                 ForEach-Object { "y$_=>$(Select-AtY $list $_)" }) -join ' ')
     Check ($cy -ge 10 -and $cy -le 64) 'row pitch calibrated from real clicks'
 
     function Click-Row([int]$row) {
@@ -371,11 +450,11 @@ Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) 'complex
 
 # and the view can still be switched inside complex mode
 [Probe]::ClickButton($main, 1102)      # IDC_BTN_BASE + BTN_VIEW
-Start-Sleep -Milliseconds 9000
+[void](Wait-Load 120)
 Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'view toggle still reaches the mock menu'
 
 [Probe]::ClickButton($main, 1102)
-Start-Sleep -Milliseconds 2000
+[void](Wait-Load 60)
 Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) 'view toggle goes back to the registry list'
 
 $uiTxt = if (Test-Path $uiFile) { [IO.File]::ReadAllText($uiFile, [Text.Encoding]::Unicode) } else { '' }
@@ -383,7 +462,7 @@ Write-Host "ui.txt: '$uiTxt'"
 Check ($uiTxt -match 'complex') 'the mode choice is remembered on disk'
 
 [Probe]::SendTarget($main, $env:WINDIR)
-Start-Sleep -Milliseconds 5000
+[void](Wait-Load 120)
 $dirRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 $tlabel2 = [Probe]::Text($targetlabel)
 Write-Host "folder target rows: $dirRows"
@@ -441,9 +520,9 @@ Check (-not $proc.HasExited) 'app survives the picker'
 
 # ---- the remembered mode must survive a restart, and 简单模式 must still work
 [Probe]::ClickButton($main, 1111)      # back to 简单模式
-Start-Sleep -Milliseconds 3000
+Start-Sleep -Milliseconds 1500
 Check (-not [Probe]::Visible($tree)) 'switching back to 简单模式 hides the tree again'
-Start-Sleep -Milliseconds 9000         # the worker re-dumps the real menu
+Check (Wait-Load 120) '简单模式 reloads the mock menu in the background'
 Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) '简单模式 returns to the mock menu'
 $uiTxt = if (Test-Path $uiFile) { [IO.File]::ReadAllText($uiFile, [Text.Encoding]::Unicode) } else { '' }
 Check ($uiTxt -match 'simple') 'the simple-mode choice is remembered too'

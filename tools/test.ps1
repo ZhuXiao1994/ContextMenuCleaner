@@ -32,7 +32,11 @@ Step 'build' {
 }
 
 Step 'headless self-test' {
-    Get-Process RightKeyManager -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
+    # A process with no threads left is a kernel zombie the host still holds a
+    # handle to: it has no window and no code, and Kill() on it is denied.
+    Get-Process RightKeyManager -ErrorAction SilentlyContinue |
+        Where-Object { $_.Threads.Count -gt 0 } |
+        ForEach-Object { try { $_.Kill() } catch { } }
     Start-Sleep -Milliseconds 500
     $out = Join-Path $root 'build\selftest.txt'
     Remove-Item $out -ErrorAction SilentlyContinue

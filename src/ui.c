@@ -76,9 +76,39 @@ static BOOL      g_loading;
 static BOOL      g_simple = TRUE;
 static BOOL      g_mode_applied;
 
+/* Where the list sits, so the loading panel can cover exactly that area. */
+static RECT      g_load_rect;
+
+/* Building the real menu takes two worker processes (~4 s + ~3 s, plus a retry
+ * when a handler crashes). Waiting for them on the UI thread froze the window,
+ * so they run asynchronously and this state machine drives them. */
+#define TIMER_JOB   1
+#define JOB_CAP_MS  30000           /* give up on a worker that never returns */
+
+enum { JOB_IDLE = 0, JOB_MENU, JOB_HANDLERS };
+
+static struct {
+    HANDLE proc;                    /* running worker, NULL between phases  */
+    int    phase;                   /* JOB_*                                */
+    DWORD  started;                 /* GetTickCount() at this phase's start  */
+    DWORD  began;                   /* GetTickCount() at load start          */
+    UINT   attempt;                 /* handler-dump attempt (0-based)        */
+    UINT   skip_n;
+    WCHAR  skip[3][48];             /* handlers that crashed the worker      */
+    WCHAR  tmp[MAX_PATH];
+    WCHAR  target[SCOPE_PARAM];     /* what this load was started for        */
+    BOOL   active;                  /* loading panel is up                   */
+    BOOL   want;                    /* another load was requested meanwhile  */
+    BOOL   failed;
+    UINT   tick;                    /* drives the panel animation            */
+} g_job;
+
 /* defined further down, needed by the detail/action code above them */
 static Entry *find_handler_entry(const WCHAR *clsid);
 static Entry *action_entry_at_row(int row);
+static const WCHAR *job_title(void);
+static void menu_job_finish(void);
+static void menu_job_run(void);
 
 /* ------------------------------------------------------------- helpers */
 
@@ -130,6 +160,15 @@ static void update_status(void)
 {
     UINT i, active = 0, off = 0, mapped = 0;
     WCHAR buf[600];
+
+    /* While a worker is building the menu the list is covered by the loading
+     * panel; the status bar says what step we are on and how long it has taken. */
+    if (g_job.active) {
+        wfmt(buf, 600, L"%s · %s   |   %s…（已用 %u 秒）", os_label(), menu_mode_text(),
+             job_title(), (unsigned)((GetTickCount() - g_job.began) / 1000));
+        set_status(buf);
+        return;
+    }
 
     for (i = 0; i < g_entries.n; i++) {
         if (entry_is_active(g_entries.v[i])) active++; else off++;
@@ -520,6 +559,16 @@ static void detail_menu_summary(void)
     SetWindowTextW(g_detail, buf);
 }
 
+/* The menu is still being built: say so where the explanation normally goes. */
+static void detail_loading(void)
+{
+    SetWindowTextW(g_detail,
+        L"正在读取真实右键菜单…\r\n"
+        L"\r\n"
+        L"这一步是让系统自己把菜单搭出来，需要把注册表里所有右键扩展都加载\r\n"
+        L"一遍，所以通常要几秒钟。读取在后台进行，窗口不会卡住，读完自动显示。\r\n");
+}
+
 static void update_detail(void)
 {
     int sel = (int)SendMessageW(g_list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
@@ -527,6 +576,7 @@ static void update_detail(void)
     Entry *e = entry_at_row(sel);
 
     if (g_view_menu) {
+        if (g_job.active) { detail_loading(); return; }
         if (!r) { detail_menu_summary(); return; }
         if (r->flags & MR_SEP) { SetWindowTextW(g_detail, L""); return; }
         if (e) { show_entry_detail(e); return; }
@@ -674,135 +724,6 @@ static int map_row(const MenuRow *r)
     return -1;
 }
 
-/* Which handler owns which menu item. Runs in its own worker pass and is
- * retried past handlers that crash the process, so one bad shell extension
- * costs us its own rows, not the whole table. */
-static void load_handler_items(void)
-{
-    WCHAR exe[MAX_PATH], tmp[MAX_PATH], tdir[MAX_PATH];
-    WCHAR cmd[MAX_PATH * 4 + 96];
-    WCHAR skip[3][48];
-    UINT skip_n = 0, attempt, k;
-
-    if (g_scope.id != SCOPE_TARGET || !g_target[0]) return;
-
-    /* The attribution only depends on the target, not on our edits, so keep it
-     * across refreshes - re-running it costs a process spawn plus a retry. */
-    if (g_hitems && g_hitems_for[0] && wequal_i(g_hitems_for, g_target)) return;
-
-    xfree(g_hitems);
-    g_hitems = NULL;
-    g_hitems_n = 0;
-    g_hitems_for[0] = 0;
-
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    GetTempPathW(MAX_PATH, tdir);
-    wfmt(tmp, MAX_PATH, L"%srkm-handlers-%u.txt", tdir, (unsigned)GetCurrentProcessId());
-
-    for (attempt = 0; attempt < 3; attempt++) {
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        DWORD rc = 1;
-        WCHAR last[48];
-
-        wfmt(cmd, MAX_PATH * 4 + 96, L"\"%s\" --handlerdump \"%s\" \"%s\"",
-             exe, tmp, g_target);
-        for (k = 0; k < skip_n; k++) {
-            wcat(cmd, MAX_PATH * 4 + 96, L" \"");
-            wcat(cmd, MAX_PATH * 4 + 96, skip[k]);
-            wcat(cmd, MAX_PATH * 4 + 96, L"\"");
-        }
-
-        memset(&si, 0, sizeof(si));
-        si.cb = sizeof(si);
-        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                            NULL, NULL, &si, &pi))
-            break;
-        WaitForSingleObject(pi.hProcess, 30000);
-        GetExitCodeProcess(pi.hProcess, &rc);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-
-        last[0] = 0;
-        menu_load_handlers(tmp, &g_hitems, &g_hitems_n, last, 48);
-        if (rc == 0) break;                       /* clean run */
-
-        /* crashed: keep what we got, skip the handler it died on, try again */
-        if (skip_n >= 3 || !last[0]) break;
-        wcpy(skip[skip_n], 48, last);
-        skip_n++;
-        xfree(g_hitems);
-        g_hitems = NULL;
-        g_hitems_n = 0;
-    }
-
-    wcpy(g_hitems_for, SCOPE_PARAM, g_target);
-    DeleteFileW(tmp);
-}
-
-/* Ask the shell itself for the menu, in a child process: populating a menu
- * loads every registered shell extension into the process, and one broken
- * third-party handler must not be able to take this window down with it. */
-static BOOL load_menu_rows(void)
-{
-    WCHAR exe[MAX_PATH], tmp[MAX_PATH], tdir[MAX_PATH], cmd[MAX_PATH * 3 + 16];
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    UINT i;
-    BOOL ok;
-
-    xfree(g_rows);
-    g_rows = NULL;
-    g_rows_n = 0;
-
-    if (g_scope.id != SCOPE_TARGET || !g_target[0]) return FALSE;
-
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    GetTempPathW(MAX_PATH, tdir);
-    wfmt(tmp, MAX_PATH, L"%srkm-menu-%u.txt", tdir, (unsigned)GetCurrentProcessId());
-    DeleteFileW(tmp);
-    wfmt(cmd, MAX_PATH * 3 + 16, L"\"%s\" --menudump \"%s\" \"%s\"", exe, tmp, g_target);
-
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                       NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 30000);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-
-    ok = menu_load(tmp, &g_rows, &g_rows_n, NULL, NULL);
-    DeleteFileW(tmp);
-    if (!ok) {
-        xfree(g_rows); g_rows = NULL; g_rows_n = 0;
-        return FALSE;
-    }
-
-    load_handler_items();            /* separate, crash-tolerant pass */
-
-    /* Only top-level rows can be traced to a registry key or to a handler that
-     * added it to the merged menu: the attribution pass reads what each handler
-     * puts directly into the popup we hand it. */
-    for (i = 0; i < g_rows_n; i++) {
-        const WCHAR *h;
-
-        if (g_rows[i].depth > 0) continue;
-        g_rows[i].entry = map_row(&g_rows[i]);
-        h = handler_for_row(&g_rows[i]);
-        if (h) wcpy(g_rows[i].handler, 48, h);
-    }
-
-    /* A submenu belongs to whatever produced its parent, so a child row can be
-     * switched off by blocking the same handler. */
-    for (i = 0; i < g_rows_n; i++) {
-        int p = g_rows[i].parent;
-        if (g_rows[i].depth > 0 && p >= 0 && (UINT)p < g_rows_n && !g_rows[i].handler[0])
-            wcpy(g_rows[i].handler, 48, g_rows[p].handler);
-    }
-    return TRUE;
-}
-
 /* ------------------------------------------------------------ list styling */
 
 static const int g_techw[COL_COUNT] = { 230, 90, 110, 90, 420 };
@@ -876,17 +797,353 @@ static void apply_view_style(void)
     }
 }
 
+/* --------------------------------------------------- asynchronous loading */
+
+/* The menu has to be built by the shell itself, in a child process (see menu.h):
+ * one broken third-party handler must not be able to take this window down.
+ * That used to be a WaitForSingleObject on the UI thread - on this machine the
+ * dump takes ~4 s, then the handler attribution pass ~3 s, then a retry ~2 s
+ * after the crashing handler, so selecting a file froze the window for ten
+ * seconds. Now a 100 ms timer polls the child: the message loop keeps running,
+ * the loading panel covers the list area, and the window stays usable.
+ *
+ * Only this thread ever touches g_rows/g_hitems, so there is nothing to lock.
+ * A request that arrives while a load is running sets `want`: the running load
+ * finishes, its result is dropped and the new one starts - no TerminateProcess,
+ * no half-installed state. */
+
+static const WCHAR *job_title(void)
+{
+    return g_job.phase == JOB_HANDLERS ? L"正在定位菜单项的来源"
+                                       : L"正在读取真实右键菜单";
+}
+
+static const WCHAR *job_note(void)
+{
+    if (g_job.phase != JOB_HANDLERS)
+        return L"让系统自己把菜单搭出来，需要把注册表里所有右键扩展都加载一遍。";
+    return g_job.attempt > 0
+        ? L"跳过会崩溃的扩展后继续，这样「屏蔽」才能精确生效。"
+        : L"逐个询问 COM 扩展贡献了哪些菜单项，这样「屏蔽」才能精确生效。";
+}
+
+/* The panel is painted by hand: no extra window class, no extra control. */
+static void paint_loading(HDC dc)
+{
+    RECT rc = g_load_rect, card, line, bar;
+    int cw = 470, ch = 132, x, y, track = 260, seg = 80, p;
+    WCHAR buf[160];
+    UINT k, dots;
+
+    FillRect(dc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+
+    if (cw > rc.right - rc.left - 24) cw = rc.right - rc.left - 24;
+    if (ch > rc.bottom - rc.top - 24) ch = rc.bottom - rc.top - 24;
+    if (cw < 140 || ch < 70) return;
+    x = rc.left + ((rc.right - rc.left) - cw) / 2;
+    y = rc.top + ((rc.bottom - rc.top) - ch) / 2;
+    card.left = x; card.top = y; card.right = x + cw; card.bottom = y + ch;
+
+    FillRect(dc, &card, GetSysColorBrush(COLOR_WINDOW));
+    FrameRect(dc, &card, GetSysColorBrush(COLOR_3DSHADOW));
+
+    SelectObject(dc, g_font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+
+    wcpy(buf, 160, job_title());
+    dots = g_job.tick % 4;
+    for (k = 0; k < dots; k++) wcat(buf, 160, L".");
+
+    line = card;
+    line.left += 16; line.right -= 16;
+    line.top = card.top + 16; line.bottom = line.top + 24;
+    DrawTextW(dc, buf, -1, &line, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    line.top += 28; line.bottom = line.top + 36;
+    DrawTextW(dc, job_note(), -1, &line, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+
+    /* a marquee, so it is obvious that something is still moving */
+    bar.left = card.left + (cw - track) / 2;
+    bar.right = bar.left + track;
+    bar.top = card.bottom - 48; bar.bottom = bar.top + 10;
+    FillRect(dc, &bar, GetSysColorBrush(COLOR_BTNFACE));
+    FrameRect(dc, &bar, GetSysColorBrush(COLOR_3DSHADOW));
+    p = (int)((g_job.tick * 24) % (UINT)(track + seg)) - seg;
+    {
+        RECT b = bar;
+        b.left = bar.left + (p < 0 ? 0 : p);
+        b.right = bar.left + (p + seg > track ? track : p + seg);
+        if (b.right > b.left) FillRect(dc, &b, GetSysColorBrush(COLOR_HIGHLIGHT));
+    }
+
+    wfmt(buf, 160, L"已用 %u 秒 — 读取在后台进行，窗口不会卡住，读完自动显示。",
+         (unsigned)((GetTickCount() - g_job.began) / 1000));
+    line.top = card.bottom - 30; line.bottom = line.top + 20;
+    SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+    DrawTextW(dc, buf, -1, &line, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void job_show(void)
+{
+    g_job.active = TRUE;
+    g_job.tick = 0;
+    ShowWindow(g_list, SW_HIDE);          /* the panel is drawn where it was */
+    InvalidateRect(g_main, &g_load_rect, TRUE);
+    UpdateWindow(g_main);
+    update_status();
+}
+
+static void job_hide(void)
+{
+    if (g_job.active) {
+        g_job.active = FALSE;
+        ShowWindow(g_list, SW_SHOW);
+        InvalidateRect(g_main, &g_load_rect, TRUE);
+        update_status();               /* the status bar stops saying 正在 */
+    }
+    /* If the user switched to the registry list the worker keeps running: the
+     * timer has to survive so the child process still gets collected. */
+    if (!g_job.proc) KillTimer(g_main, TIMER_JOB);
+}
+
+/* Start the worker for the current phase. The dump file name is per process, so
+ * a load can never read another load's output. */
+static BOOL job_spawn(void)
+{
+    WCHAR exe[MAX_PATH], tdir[MAX_PATH], cmd[MAX_PATH * 4 + 96];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    UINT k;
+
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    GetTempPathW(MAX_PATH, tdir);
+    wfmt(g_job.tmp, MAX_PATH, L"%srkm-job-%u.txt", tdir,
+         (unsigned)GetCurrentProcessId());
+
+    if (g_job.phase == JOB_MENU) {
+        wfmt(cmd, MAX_PATH * 4 + 96, L"\"%s\" --menudump \"%s\" \"%s\"",
+             exe, g_job.tmp, g_job.target);
+    } else {
+        wfmt(cmd, MAX_PATH * 4 + 96, L"\"%s\" --handlerdump \"%s\" \"%s\"",
+             exe, g_job.tmp, g_job.target);
+        for (k = 0; k < g_job.skip_n; k++) {
+            wcat(cmd, MAX_PATH * 4 + 96, L" \"");
+            wcat(cmd, MAX_PATH * 4 + 96, g_job.skip[k]);
+            wcat(cmd, MAX_PATH * 4 + 96, L"\"");
+        }
+    }
+
+    DeleteFileW(g_job.tmp);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &pi))
+        return FALSE;
+    CloseHandle(pi.hThread);
+    g_job.proc = pi.hProcess;
+    g_job.started = GetTickCount();
+    return TRUE;
+}
+
+static void menu_job_run(void)
+{
+    if (!g_view_menu || g_scope.id != SCOPE_TARGET || !g_target[0]) {
+        job_hide();
+        return;
+    }
+
+    xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+    /* The attribution table depends only on the target, so keep it across a
+     * refresh of the same target; drop it when the target changed. */
+    if (!g_hitems || !g_hitems_for[0] || !wequal_i(g_hitems_for, g_target)) {
+        xfree(g_hitems);  g_hitems = NULL;  g_hitems_n = 0;
+        g_hitems_for[0] = 0;
+    }
+
+    wcpy(g_job.target, SCOPE_PARAM, g_target);
+    g_job.skip_n = 0;
+    g_job.attempt = 0;
+    g_job.want = FALSE;
+    g_job.failed = FALSE;
+    g_job.phase = JOB_MENU;
+    g_job.began = GetTickCount();
+
+    job_show();
+    if (!job_spawn()) { g_job.failed = TRUE; menu_job_finish(); return; }
+    if (!SetTimer(g_main, TIMER_JOB, 100, NULL)) {
+        /* no timer means the worker could never be collected: stop it here */
+        TerminateProcess(g_job.proc, 1);
+        CloseHandle(g_job.proc);
+        g_job.proc = NULL;
+        g_job.failed = TRUE;
+        menu_job_finish();
+    }
+}
+
+/* Public entry: load the mock menu for the current target, without blocking. */
+static void menu_job_begin(void)
+{
+    if (g_job.proc) {
+        g_job.want = TRUE;              /* one worker at a time */
+        xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+        return;
+    }
+    menu_job_run();
+}
+
+static void menu_job_handlers_done(DWORD rc)
+{
+    WCHAR last[48];
+
+    last[0] = 0;
+    xfree(g_hitems);
+    g_hitems = NULL;
+    g_hitems_n = 0;
+    menu_load_handlers(g_job.tmp, &g_hitems, &g_hitems_n, last, 48);
+    DeleteFileW(g_job.tmp);
+
+    /* A crashing handler costs us its own rows and nothing else: note where it
+     * died and retry past it. */
+    if (rc != 0 && g_job.skip_n < 3 && last[0]) {
+        wcpy(g_job.skip[g_job.skip_n], 48, last);
+        g_job.skip_n++;
+        g_job.attempt++;
+        g_job.phase = JOB_HANDLERS;
+        if (!job_spawn()) { g_job.failed = TRUE; menu_job_finish(); }
+        return;
+    }
+    wcpy(g_hitems_for, SCOPE_PARAM, g_job.target);
+    menu_job_finish();
+}
+
+static void menu_job_menu_done(void)
+{
+    xfree(g_rows);
+    g_rows = NULL;
+    g_rows_n = 0;
+    if (!menu_load(g_job.tmp, &g_rows, &g_rows_n, NULL, NULL)) {
+        xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+        g_job.failed = TRUE;
+        menu_job_finish();
+        return;
+    }
+    DeleteFileW(g_job.tmp);
+
+    if (g_hitems && g_hitems_for[0] && wequal_i(g_hitems_for, g_job.target)) {
+        menu_job_finish();              /* attribution already known */
+        return;
+    }
+    g_job.attempt = 0;
+    g_job.phase = JOB_HANDLERS;
+    if (!job_spawn()) { g_job.failed = TRUE; menu_job_finish(); }
+}
+
+static void menu_job_finish(void)
+{
+    BOOL stale = !wequal_i(g_job.target, g_target);
+    BOOL again = g_job.want;
+    BOOL failed = g_job.failed;
+    UINT i;
+
+    if (g_job.proc) { CloseHandle(g_job.proc); g_job.proc = NULL; }
+    DeleteFileW(g_job.tmp);
+    g_job.phase = JOB_IDLE;
+    g_job.want = FALSE;
+    g_job.failed = FALSE;
+
+    if (stale) {
+        /* the answer belongs to a target nobody is looking at any more */
+        xfree(g_rows);   g_rows = NULL;   g_rows_n = 0;
+        xfree(g_hitems); g_hitems = NULL; g_hitems_n = 0;
+        g_hitems_for[0] = 0;
+    } else {
+        /* Only top-level rows can be traced to a registry key or to a handler
+         * that added it to the merged menu: the attribution pass reads what each
+         * handler puts directly into the popup we hand it. */
+        for (i = 0; i < g_rows_n; i++) {
+            const WCHAR *h;
+
+            if (g_rows[i].depth > 0) continue;
+            g_rows[i].entry = map_row(&g_rows[i]);
+            h = handler_for_row(&g_rows[i]);
+            if (h) wcpy(g_rows[i].handler, 48, h);
+        }
+
+        /* A submenu belongs to whatever produced its parent, so a child row can
+         * be switched off by blocking the same handler. */
+        for (i = 0; i < g_rows_n; i++) {
+            int p = g_rows[i].parent;
+            if (g_rows[i].depth > 0 && p >= 0 && (UINT)p < g_rows_n && !g_rows[i].handler[0])
+                wcpy(g_rows[i].handler, 48, g_rows[p].handler);
+        }
+    }
+
+    job_hide();
+
+    /* A newer request arrived while we were working: run it. The attribution
+     * table survives (same target), so only the menu dump is repeated. */
+    if (again && !failed) { menu_job_run(); return; }
+
+    if (!g_view_menu) {
+        /* The user switched to the registry list in the meantime: leave that
+         * list and its selection exactly as they are. */
+        xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+        return;
+    }
+
+    apply_view_style();
+    clear_list_selection();
+    rebuild_visible();
+    update_target_label();
+    update_detail();
+    update_buttons();
+
+    if (failed) {
+        set_status(L"读取真实右键菜单失败（可能某个第三方扩展崩溃了）— 点「刷新」可以重试。");
+        if (!g_rows_n)
+            SetWindowTextW(g_detail,
+                L"读取真实右键菜单失败。\r\n\r\n"
+                L"可能是某个第三方右键扩展在枚举时崩溃了。\r\n"
+                L"点「刷新」可以重试；如果一直失败，可以切到复杂模式，\r\n"
+                L"在注册表明细里逐个屏蔽可疑的扩展。\r\n");
+    }
+}
+
+/* One timer tick: keep the panel moving, and collect the worker when it exits. */
+static void menu_job_tick(void)
+{
+    DWORD rc = 0;
+
+    g_job.tick++;
+    if (g_job.active) InvalidateRect(g_main, &g_load_rect, FALSE);
+    if (g_job.tick % 10 == 0) update_status();      /* keep "已用 N 秒" honest */
+    if (!g_job.proc) return;
+
+    if (WaitForSingleObject(g_job.proc, 0) == WAIT_TIMEOUT) {
+        if (GetTickCount() - g_job.started <= JOB_CAP_MS) return;
+        /* a handler that never returns: kill the worker, not the window */
+        TerminateProcess(g_job.proc, 1);
+        WaitForSingleObject(g_job.proc, 1000);
+    }
+    GetExitCodeProcess(g_job.proc, &rc);
+    CloseHandle(g_job.proc);
+    g_job.proc = NULL;
+
+    if (g_job.phase == JOB_MENU) menu_job_menu_done();
+    else menu_job_handlers_done(rc);
+}
+
 static void set_view(BOOL menu)
 {
     if (g_view_menu == menu) return;
 
     if (menu) {
-        HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
         g_view_menu = TRUE;
-        load_menu_rows();
-        SetCursor(old);
+        menu_job_begin();               /* rows arrive asynchronously */
     } else {
         g_view_menu = FALSE;
+        job_hide();                     /* a running load goes on, unseen */
         xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
     }
 
@@ -899,8 +1156,6 @@ static void set_view(BOOL menu)
 
 static void load_scope(const Scope *sc)
 {
-    HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
-
     g_scope = *sc;
     if (sc->id != SCOPE_TARGET) g_view_menu = FALSE;   /* menu view needs a target */
 
@@ -912,9 +1167,10 @@ static void load_scope(const Scope *sc)
     }
     g_loading = FALSE;
 
-    if (g_view_menu) {
-        load_menu_rows();
+    if (g_view_menu && sc->id == SCOPE_TARGET && g_target[0]) {
+        menu_job_begin();               /* panel up, rows arrive later */
     } else {
+        job_hide();
         xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
     }
 
@@ -924,7 +1180,6 @@ static void load_scope(const Scope *sc)
     update_target_label();
     update_detail();
     update_buttons();
-    SetCursor(old);
 }
 
 /* ---------------------------------------------------------------- tree */
@@ -1162,14 +1417,25 @@ static void layout_children(int w, int h)
 
     if (g_simple) {
         ShowWindow(g_tree, SW_HIDE);
-        MoveWindow(g_list, pad, top, w - 2 * pad, h - top - bottom, TRUE);
+        g_load_rect.left = pad;
+        g_load_rect.top = top;
+        g_load_rect.right = w - pad;
+        g_load_rect.bottom = h - bottom;
+        MoveWindow(g_list, g_load_rect.left, top, g_load_rect.right - g_load_rect.left,
+                   h - top - bottom, TRUE);
     } else {
         MoveWindow(g_tree, pad, top, treeW, h - top - bottom, TRUE);
-        MoveWindow(g_list, pad + treeW + pad, top, w - 2 * pad - treeW - pad,
+        g_load_rect.left = pad + treeW + pad;
+        g_load_rect.top = top;
+        g_load_rect.right = w - pad;
+        g_load_rect.bottom = h - bottom;
+        MoveWindow(g_list, g_load_rect.left, top, g_load_rect.right - g_load_rect.left,
                    h - top - bottom, TRUE);
     }
     MoveWindow(g_detail, pad, h - bottom + pad, w - 2 * pad, bottom - pad - statusH - 6, TRUE);
     MoveWindow(g_status, pad, h - statusH - 4, w - 2 * pad, statusH, TRUE);
+
+    if (g_job.active) InvalidateRect(g_main, &g_load_rect, TRUE);   /* keep the panel in place */
 }
 
 /* ------------------------------------------------------- simple / complex */
@@ -1263,6 +1529,7 @@ static void apply_mode(BOOL simple, BOOL save)
             g_scope.id = 0;
             g_scope.param[0] = 0;
             el_clear(&g_entries);
+            job_hide();
             xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
             g_view_menu = FALSE;
             apply_view_style();
@@ -1385,6 +1652,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         mmi->ptMinTrackSize.y = 560;
         return 0;
     }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (g_job.active) paint_loading(dc);      /* the list is hidden under it */
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    /* Polls the menu worker; the UI stays in its message loop meanwhile. */
+    case WM_TIMER:
+        if (wp == TIMER_JOB) { menu_job_tick(); return 0; }
+        break;
 
     /* Drag a file or folder from Explorer onto the window. */
     case WM_DROPFILES: {
@@ -1555,6 +1835,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_DESTROY:
+        KillTimer(g_main, TIMER_JOB);
+        if (g_job.proc) {
+            TerminateProcess(g_job.proc, 0);      /* no worker outlives the window */
+            CloseHandle(g_job.proc);
+            g_job.proc = NULL;
+        }
+        DeleteFileW(g_job.tmp);
         PostQuitMessage(0);
         return 0;
 

@@ -238,6 +238,22 @@ SHParseDisplayName(path) → SHBindToParent → IShellFolder::GetUIObjectOf(IID_
 - 菜单读取跑在**子进程**里（`--menudump` / `--handlerdump`），崩了也不影响主界面；
 - 处理器归属那一趟**边跑边写盘**，每个处理器前先写一行 `P|<clsid>`；子进程崩溃后，主界面读出最后那个标记，把它加进跳过列表重跑，最多重试 3 次——代价只是那一个处理器自己的行丢了归属。
 
+**为什么不阻塞界面**：这两趟子进程在本机实测是 4.0 s + 3.4 s（崩）+ 2.0 s（重试）≈ **9.4 s**。最初写成 `WaitForSingleObject` 直接等，结果是选一个文件整个窗口冻住十秒——用户看到的就是「卡死」。现在改成异步状态机：
+
+```
+menu_job_begin()  ──►  job_show()            加载卡片盖住列表，立刻 UpdateWindow
+                      job_spawn()            CreateProcess，不等待
+                      SetTimer(100ms)        ──►  menu_job_tick()
+                                                  ├─ WaitForSingleObject(proc, 0)
+                                                  ├─ 没结束：重画卡片（进度条 + 已用秒数）
+                                                  └─ 结束了：收集 → 下一阶段 / 收尾
+```
+
+- 只有**主线程**碰 `g_rows` / `g_hitems`，子进程只写临时文件，所以没有任何锁；
+- 每个阶段有 30 秒上限，超时 `TerminateProcess` 掉那个卡住的处理器，而不是卡住窗口；
+- 读取期间用户换了目标：**不**去 `TerminateProcess` 正在跑的 worker（它里面装着别人的 shell 扩展，杀它没必要），只置 `want=1`；当前这趟跑完后丢弃结果、按新目标重跑，不会出现半装状态；
+- 用户在读取期间切到复杂模式/注册表视图：卡片收起，worker 继续跑完并悄悄丢弃，**不动**用户正在看的列表和选中项。
+
 ### 3.3 Win11 与 Win11 之前的分代处理
 
 读 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\CurrentBuildNumber`，`build >= 22000` 即 Windows 11。两代系统**动作完全一样**（都只写 HKCU），差别在「改完之后在菜单的哪一层看到结果」，所以只在**展示与开关**上分代：
@@ -256,7 +272,7 @@ SHParseDisplayName(path) → SHBindToParent → IShellFolder::GetUIObjectOf(IID_
 
 ## 4. 体积策略
 
-目标是 **30KB 以内**（实测 2.5KB 的 MessageBox 程序已验证工具链可行）；加了文件选择框、分代处理、真实菜单读取和模式切换之后实测 **78KB**，仍比任何一个 Electron/Qt 同类工具小两个数量级。
+目标是 **30KB 以内**（实测 2.5KB 的 MessageBox 程序已验证工具链可行）；加了文件选择框、分代处理、真实菜单读取、模式切换和异步加载卡片之后实测 **83KB**，仍比任何一个 Electron/Qt 同类工具小两个数量级。
 
 | 手段 | 效果 |
 | --- | --- |
@@ -287,6 +303,7 @@ SHParseDisplayName(path) → SHBindToParent → IShellFolder::GetUIObjectOf(IID_
 | M7 | **模拟菜单**：让系统搭出真实菜单，并把它和注册表项/COM 处理器对应起来 |
 | M7.1 | 子菜单展开到最后一层（懒填充 + 「发送到」文件夹）、菜单列宽自适应、点击折叠/展开 |
 | M7.2 | **简单模式 / 复杂模式**：简单模式只留「选目标 → 看真实菜单 → 禁用/屏蔽」，复杂模式恢复全部入口并默认注册表视图；模式记忆写盘 |
+| M7.3 | **异步读取 + 加载卡片**：菜单读取改由 100 ms 定时器驱动子进程，窗口不再冻结；列表区域显示带进度条和已用秒数的加载卡片，读取期间换目标/切模式不会留下半截状态 |
 | M8 | 打磨：排序、颜色、快捷键、图标、错误提示 |
 
 `--dump` 是刻意设计的：GUI 程序不方便自动化测试，命令行模式让注册表扫描逻辑可以被脚本验证。
