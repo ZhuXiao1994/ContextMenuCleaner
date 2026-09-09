@@ -28,9 +28,12 @@
 
 #define IDC_BTN_BASE    1100
 
+/* The two mode buttons sit leftmost but keep the last ids, so the ids of the
+ * pre-existing buttons never move. */
 enum {
     BTN_PICKFILE = 0, BTN_PICKDIR, BTN_VIEW, BTN_REFRESH, BTN_DISABLE, BTN_ENABLE,
-    BTN_BLOCK, BTN_DELETE, BTN_BACKUP, BTN_UNDO, BTN_CLASSIC, BTN_COUNT
+    BTN_BLOCK, BTN_DELETE, BTN_BACKUP, BTN_UNDO, BTN_CLASSIC,
+    BTN_MODE_SIMPLE, BTN_MODE_COMPLEX, BTN_COUNT
 };
 
 /* automation / testing hook: another process may push a target path in */
@@ -66,6 +69,12 @@ static Scope   **g_nodes;
 static UINT      g_nodes_n, g_nodes_cap;
 static HTREEITEM g_ext_root, g_target_root;
 static BOOL      g_loading;
+
+/* 简单模式 (default): pick a file or folder, look at its real menu. Everything
+ * else - the scope tree, the registry view, backup/delete/classic-menu - lives
+ * behind 复杂模式. */
+static BOOL      g_simple = TRUE;
+static BOOL      g_mode_applied;
 
 /* defined further down, needed by the detail/action code above them */
 static Entry *find_handler_entry(const WCHAR *clsid);
@@ -125,7 +134,10 @@ static void update_status(void)
     for (i = 0; i < g_entries.n; i++) {
         if (entry_is_active(g_entries.v[i])) active++; else off++;
     }
-    if (g_view_menu) {
+    if (g_simple && !g_target[0]) {
+        wfmt(buf, 600, L"%s · %s   |   简单模式 — 请先选择文件或文件夹", os_label(),
+             menu_mode_text());
+    } else if (g_view_menu) {
         for (i = 0; i < g_rows_n; i++)
             if (g_rows[i].entry >= 0 || g_rows[i].handler[0]) mapped++;
         wfmt(buf, 600, L"%s · %s   |   模拟菜单 %u 项（显示 %u，其中 %u 项可禁用/屏蔽）%s",
@@ -326,6 +338,19 @@ static void draw_menu_row(LPNMLVCUSTOMDRAW cd)
     }
 }
 
+/* Nothing picked yet in 简单模式: say what to do instead of showing nothing. */
+static void detail_simple_hint(void)
+{
+    SetWindowTextW(g_detail,
+        L"简单模式\r\n"
+        L"点「选择文件…」或「选择文件夹…」，也可以直接把文件拖进窗口。\r\n"
+        L"然后这里会按资源管理器的真实顺序列出这个目标的右键菜单，\r\n"
+        L"选中任意一项即可看到它从哪里来，并且可以禁用 / 屏蔽它。\r\n"
+        L"\r\n"
+        L"想看注册表明细、按文件类型浏览、备份或恢复经典菜单时，\r\n"
+        L"点左上角的「复杂模式」。\r\n");
+}
+
 /* Nothing selected while a target is loaded: explain where the rows come from. */
 static void detail_target_summary(void)
 {
@@ -514,7 +539,11 @@ static void update_detail(void)
         return;
     }
 
-    if (!e) { detail_target_summary(); return; }
+    if (!e) {
+        if (g_simple && !g_target[0]) detail_simple_hint();
+        else detail_target_summary();
+        return;
+    }
     show_entry_detail(e);
 }
 
@@ -817,18 +846,21 @@ static int measure_menu_width(void)
 
 static void apply_view_style(void)
 {
+    /* 简单模式 never shows the technical table: with nothing picked yet it is an
+     * empty popup, not an empty registry grid. */
+    BOOL menu = g_view_menu || g_simple;
     LONG style = GetWindowLongW(g_list, GWL_STYLE);
     RECT rc;
     int i;
 
-    if (g_view_menu) style |= LVS_NOCOLUMNHEADER;
-    else             style &= ~LVS_NOCOLUMNHEADER;
+    if (menu) style |= LVS_NOCOLUMNHEADER;
+    else      style &= ~LVS_NOCOLUMNHEADER;
     SetWindowLongW(g_list, GWL_STYLE, style);
     SetWindowPos(g_list, NULL, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
     GetClientRect(g_list, &rc);
-    if (g_view_menu) {
+    if (menu) {
         g_menu_w = measure_menu_width();
         if (g_menu_w <= 0) g_menu_w = 240;
         if (g_menu_w > rc.right - 2) g_menu_w = rc.right - 2;
@@ -946,7 +978,9 @@ static void load_target(const WCHAR *path)
 
     if (!path || !*path) return;
     wcpy(g_target, SCOPE_PARAM, path);
-    g_view_menu = TRUE;      /* a concrete target defaults to the mock menu */
+    /* 简单模式 exists to look at the real menu; 复杂模式 keeps whatever view the
+     * user last chose (its default is the registry list). */
+    if (g_simple) g_view_menu = TRUE;
 
     if (g_scope.id == SCOPE_TARGET && wequal_i(g_scope.param, path)) {
         update_target_label();
@@ -1101,32 +1135,165 @@ static void do_classic(void)
 
 /* ------------------------------------------------------------- window */
 
-static const int g_bw[BTN_COUNT] = { 96, 104, 120, 56, 56, 56, 62, 56, 56, 56, 100 };
+static const int g_bw[BTN_COUNT] = { 96, 104, 120, 56, 56, 56, 62, 56, 56, 56, 100, 76, 76 };
+
+/* Visual order: the mode pair is the very first thing in the window. */
+static const int g_border[BTN_COUNT] = {
+    BTN_MODE_SIMPLE, BTN_MODE_COMPLEX, BTN_PICKFILE, BTN_PICKDIR, BTN_VIEW,
+    BTN_REFRESH, BTN_DISABLE, BTN_ENABLE, BTN_BLOCK, BTN_DELETE, BTN_BACKUP,
+    BTN_UNDO, BTN_CLASSIC
+};
 
 static void layout_children(int w, int h)
 {
     int pad = 8, top = 68, bottom = 150, statusH = 20;
-    int treeW = 270, bx = pad, i;
+    int treeW = g_simple ? 0 : 270, bx = pad, i, k;
 
-    for (i = 0; i < BTN_COUNT; i++) {
+    for (k = 0; k < BTN_COUNT; k++) {
+        i = g_border[k];
+        if (!IsWindowVisible(g_btn[i])) continue;
         MoveWindow(g_btn[i], bx, 8, g_bw[i], 27, TRUE);
         bx += g_bw[i] + 4;
+        if (i == BTN_MODE_COMPLEX) bx += 10;      /* gap after the mode pair */
     }
     MoveWindow(g_targetlabel, pad, 42, w - 2 * pad - 250, 20, TRUE);
     MoveWindow(g_searchlabel, w - pad - 240, 44, 48, 20, TRUE);
     MoveWindow(g_search, w - pad - 190, 40, 190, 24, TRUE);
 
-    MoveWindow(g_tree, pad, top, treeW, h - top - bottom, TRUE);
-    MoveWindow(g_list, pad + treeW + pad, top, w - 2 * pad - treeW - pad, h - top - bottom, TRUE);
+    if (g_simple) {
+        ShowWindow(g_tree, SW_HIDE);
+        MoveWindow(g_list, pad, top, w - 2 * pad, h - top - bottom, TRUE);
+    } else {
+        MoveWindow(g_tree, pad, top, treeW, h - top - bottom, TRUE);
+        MoveWindow(g_list, pad + treeW + pad, top, w - 2 * pad - treeW - pad,
+                   h - top - bottom, TRUE);
+    }
     MoveWindow(g_detail, pad, h - bottom + pad, w - 2 * pad, bottom - pad - statusH - 6, TRUE);
     MoveWindow(g_status, pad, h - statusH - 4, w - 2 * pad, statusH, TRUE);
+}
+
+/* ------------------------------------------------------- simple / complex */
+
+/* Which buttons belong to 复杂模式. The mode pair, the pickers and the four
+ * management actions stay in both modes - without them 简单模式 could not do
+ * anything. */
+static BOOL btn_in_simple(int i)
+{
+    switch (i) {
+    case BTN_MODE_SIMPLE: case BTN_MODE_COMPLEX:
+    case BTN_PICKFILE: case BTN_PICKDIR:
+    case BTN_DISABLE: case BTN_ENABLE: case BTN_BLOCK: case BTN_UNDO:
+        return TRUE;
+    default:
+        return FALSE;      /* 视图 / 刷新 / 删除 / 备份 / 经典菜单 */
+    }
+}
+
+static void mode_file(WCHAR *out, size_t cap)
+{
+    WCHAR d[MAX_PATH];
+    act_data_dir(d, MAX_PATH);
+    wfmt(out, cap, L"%s\\ui.txt", d);
+}
+
+/* Remember the choice: a file, not the registry - the app promises to write
+ * nothing but HKCU\Software\Classes. */
+static void mode_save(BOOL simple)
+{
+    WCHAR path[MAX_PATH];
+    const WCHAR *s = simple ? L"mode=simple" : L"mode=complex";
+    HANDLE h;
+    DWORD wrote = 0;
+
+    mode_file(path, MAX_PATH);
+    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    WriteFile(h, s, (DWORD)(wlen(s) * sizeof(WCHAR)), &wrote, NULL);
+    CloseHandle(h);
+}
+
+static BOOL mode_load(void)
+{
+    WCHAR path[MAX_PATH], buf[64];
+    HANDLE h;
+    DWORD got = 0;
+    BOOL simple = TRUE;                     /* 简单模式 is the default */
+
+    mode_file(path, MAX_PATH);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return simple;
+    if (ReadFile(h, buf, sizeof(buf) - sizeof(WCHAR), &got, NULL) && got >= 2 * sizeof(WCHAR)) {
+        buf[got / sizeof(WCHAR)] = 0;
+        if (wcontains_i(buf, L"complex")) simple = FALSE;
+    }
+    CloseHandle(h);
+    return simple;
+}
+
+static void apply_mode(BOOL simple, BOOL save)
+{
+    RECT rc;
+    int i;
+
+    if (g_mode_applied && g_simple == simple) return;
+    g_mode_applied = TRUE;
+    g_simple = simple;
+
+    for (i = 0; i < BTN_COUNT; i++)
+        ShowWindow(g_btn[i], (simple ? btn_in_simple(i) : TRUE) ? SW_SHOW : SW_HIDE);
+    SendMessageW(g_btn[BTN_MODE_SIMPLE], BM_SETCHECK,
+                 simple ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_btn[BTN_MODE_COMPLEX], BM_SETCHECK,
+                 simple ? BST_UNCHECKED : BST_CHECKED, 0);
+    ShowWindow(g_tree, simple ? SW_HIDE : SW_SHOW);
+
+    GetClientRect(g_main, &rc);
+    layout_children(rc.right, rc.bottom);
+
+    if (simple) {
+        /* one view only: the real menu of the picked target */
+        if (g_target[0]) {
+            if (g_scope.id != SCOPE_TARGET || !wequal_i(g_scope.param, g_target))
+                load_target(g_target);
+            else
+                set_view(TRUE);
+        } else {
+            g_scope.id = 0;
+            g_scope.param[0] = 0;
+            el_clear(&g_entries);
+            xfree(g_rows);  g_rows = NULL;  g_rows_n = 0;
+            g_view_menu = FALSE;
+            apply_view_style();
+            clear_list_selection();
+            rebuild_visible();
+        }
+    } else if (g_target[0]) {
+        /* 复杂模式 starts on the registry list, but a target stays loaded */
+        if (g_scope.id != SCOPE_TARGET || !wequal_i(g_scope.param, g_target))
+            load_target(g_target);
+        set_view(FALSE);
+    } else {
+        HTREEITEM first = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_ROOT, 0);
+        if (first)
+            first = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)first);
+        if (first) SendMessageW(g_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)first);
+    }
+
+    if (save) mode_save(simple);
+    update_target_label();
+    update_buttons();
+    update_status();
+    update_detail();
+    InvalidateRect(g_main, NULL, TRUE);
 }
 
 static void create_controls(HWND parent)
 {
     static const WCHAR *labels[BTN_COUNT] = {
         L"选择文件…", L"选择文件夹…", L"视图：模拟菜单", L"刷新", L"禁用", L"启用",
-        L"屏蔽", L"删除", L"备份", L"撤销", L"经典菜单"
+        L"屏蔽", L"删除", L"备份", L"撤销", L"经典菜单", L"简单模式", L"复杂模式"
     };
     LVCOLUMNW col;
     DWORD exstyle;
@@ -1172,8 +1339,10 @@ static void create_controls(HWND parent)
         0, 0, 0, 0, parent, (HMENU)IDC_STATUS, NULL, NULL);
 
     for (i = 0; i < BTN_COUNT; i++) {
-        g_btn[i] = CreateWindowExW(0, WC_BUTTONW, labels[i],
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON;
+        if (i == BTN_MODE_SIMPLE || i == BTN_MODE_COMPLEX)
+            style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | BS_PUSHLIKE;
+        g_btn[i] = CreateWindowExW(0, WC_BUTTONW, labels[i], style,
             0, 0, 0, 0, parent, (HMENU)(INT_PTR)(IDC_BTN_BASE + i), NULL, NULL);
     }
 
@@ -1212,7 +1381,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
-        mmi->ptMinTrackSize.x = 900;
+        mmi->ptMinTrackSize.x = 1120;   /* the complex-mode button row is wide */
         mmi->ptMinTrackSize.y = 560;
         return 0;
     }
@@ -1261,6 +1430,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             case BTN_BACKUP:   do_backup(); break;
             case BTN_UNDO:     do_undo(); break;
             case BTN_CLASSIC:  do_classic(); break;
+            case BTN_MODE_SIMPLE:  apply_mode(TRUE, TRUE); break;
+            case BTN_MODE_COMPLEX: apply_mode(FALSE, TRUE); break;
             default: break;
             }
             return 0;
@@ -1445,15 +1616,8 @@ int ui_run(HINSTANCE inst, int show)
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
 
-    /* Land on 所有文件 (*) - the first root is the empty "已选目标" placeholder. */
-    {
-        HTREEITEM first = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_ROOT, 0);
-        if (first) first = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)first);
-        if (first) {
-            SendMessageW(g_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)first);
-            load_scope(&g_scope);
-        }
-    }
+    /* 简单模式 is the default; the last choice is remembered in ui.txt. */
+    apply_mode(mode_load(), FALSE);
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

@@ -69,6 +69,8 @@ public class Probe {
 
     public static int Msg(IntPtr h, int m) { return (int)(long)SendMessage(h, m, IntPtr.Zero, IntPtr.Zero); }
     public static IntPtr MsgLP(IntPtr h, int m, IntPtr w, IntPtr l) { return SendMessage(h, m, w, l); }
+    public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
+    public const int BM_GETCHECK = 0x00F0;
     public static void SetText(IntPtr h, string s) { SendMessageStr(h, WM_SETTEXT, IntPtr.Zero, s); }
     public static bool Enabled(IntPtr h) { return IsWindowEnabled(h); }
     // GetWindowText cannot read a control owned by another process; WM_GETTEXT is marshalled.
@@ -140,6 +142,11 @@ function Check([bool]$cond, [string]$label) {
 Get-Process RightKeyManager -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
 Start-Sleep -Milliseconds 500
 
+# The mode is remembered in %LOCALAPPDATA%\RightKeyManager\ui.txt; drop it so the
+# app always starts in 简单模式 and this probe stays deterministic.
+$uiFile = Join-Path $env:LOCALAPPDATA 'RightKeyManager\ui.txt'
+Remove-Item $uiFile -Force -ErrorAction SilentlyContinue
+
 $proc = Start-Process -FilePath $Exe -PassThru
 Start-Sleep -Seconds $WaitSeconds
 $proc.Refresh()
@@ -155,7 +162,7 @@ $classes = $kids | ForEach-Object { $_.Cls }
 Check ($classes -contains 'SysTreeView32') 'scope TreeView exists'
 Check ($classes -contains 'SysListView32') 'entry ListView exists'
 Check ($classes -contains 'Edit')          'Edit controls exist (search + detail)'
-Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 11) '11 action buttons exist'
+Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 13) '13 buttons exist (11 actions + 2 modes)'
 Check ($classes -contains 'Static')        'status/static labels exist'
 
 $tree = ($kids | Where-Object { $_.Cls -eq 'SysTreeView32' } | Select-Object -First 1).H
@@ -166,12 +173,40 @@ $detail = ($edits | Where-Object { $_.Id -eq 1003 } | Select-Object -First 1).H
 $targetlabel = ($kids | Where-Object { $_.Id -eq 1007 } | Select-Object -First 1).H
 $statuslabel = ($kids | Where-Object { $_.Id -eq 1005 } | Select-Object -First 1).H
 
+function Btn([int]$index) {
+    # IDC_BTN_BASE + enum index, as in src/ui.c
+    $id = 1100 + $index
+    return ($kids | Where-Object { $_.Cls -eq 'Button' -and $_.Id -eq $id } | Select-Object -First 1)
+}
+function BtnH([int]$index) { $b = Btn $index; return $b.H }
+function Vis([int]$index) { return [Probe]::Visible((BtnH $index)) }
+function Checked([int]$index) { return [Probe]::Msg((BtnH $index), [Probe]::BM_GETCHECK) }
+
 $treeCount = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
 $listCount = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 Write-Host "tree items: $treeCount   list rows: $listCount"
 Check ($treeCount -ge 12) 'scope tree populated'
-Check ($listCount -gt 0)  'list populated for the default scope'
 Check ($targetlabel -ne [IntPtr]::Zero -and $targetlabel -ne $null) 'target label control exists'
+
+# ---- 简单模式 is the default: one thing to do, one view ------------------
+Write-Host "simple mode: tree visible = $([Probe]::Visible($tree))"
+Check (-not [Probe]::Visible($tree))        'simple mode hides the scope tree'
+Check ($listCount -eq 0)                    'simple mode starts with nothing picked'
+Check (-not (Vis 2))                        'simple mode hides the view toggle'
+Check (-not (Vis 3))                        'simple mode hides 刷新'
+Check (-not (Vis 7))                        'simple mode hides 删除'
+Check (-not (Vis 8))                        'simple mode hides 备份'
+Check (-not (Vis 10))                       'simple mode hides the classic-menu button'
+Check ((Vis 4) -and (Vis 5) -and (Vis 6) -and (Vis 9)) 'simple mode keeps 禁用/启用/屏蔽/撤销'
+Check ((Vis 0) -and (Vis 1))                'simple mode keeps both pickers'
+Check ((Checked 11) -eq 1) '简单模式 button is checked by default'
+Check ((Checked 12) -eq 0) '复杂模式 button is unchecked by default'
+$dtxt0 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+$stat0 = [Probe]::Text($statuslabel)
+Write-Host "simple detail: $($dtxt0.Substring(0, [Math]::Min(90, $dtxt0.Length)))"
+Check ($dtxt0 -match '简单模式') 'simple mode explains itself in the detail pane'
+Check ($stat0 -match '简单模式') 'status bar reports simple mode'
+
 
 # button labels
 $btns = $kids | Where-Object { $_.Cls -eq 'Button' } | Sort-Object Id
@@ -182,6 +217,7 @@ Check ($labels -match '视图') 'view toggle button present'
 Check ($labels -match '刷新') 'refresh button labelled'
 Check ($labels -match '禁用' -and $labels -match '启用') 'disable/enable buttons labelled'
 Check ($labels -match '经典菜单') 'win11 classic-menu button present'
+Check ($labels -match '简单模式' -and $labels -match '复杂模式') 'mode buttons labelled'
 
 # the classic-menu button must only be live on Windows 11 (build >= 22000)
 $build = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
@@ -189,19 +225,6 @@ $classic = $btns | Where-Object { $_.Id -eq 1110 } | Select-Object -First 1   # 
 $wantEnabled = $build -ge 22000
 Write-Host "windows build: $build  classic button enabled: $([Probe]::Enabled($classic.H))"
 Check ([Probe]::Enabled($classic.H) -eq $wantEnabled) 'classic-menu button gated on the OS generation'
-
-# drive the search box and confirm the virtual list reacts
-[Probe]::SetText($search, 'zzz-no-such-entry-zzz')
-Start-Sleep -Milliseconds 800
-$filtered = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
-Write-Host "rows after nonsense filter: $filtered"
-Check ($filtered -eq 0) 'search filter narrows the list to zero'
-
-[Probe]::SetText($search, '')
-Start-Sleep -Milliseconds 800
-$restored = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
-Write-Host "rows after clearing filter: $restored"
-Check ($restored -eq $listCount) 'clearing the filter restores all rows'
 
 # ---- target mode: push a real file, then a real folder ------------------
 [Probe]::SendTarget($main, (Resolve-Path $Exe).Path)
@@ -219,6 +242,20 @@ Check ($tlabel -match '文件') 'target label reports the item kind'
 Check ($dtxt -match '模拟菜单：') 'mock menu view is the default for a target'
 Check ($stat -match '模拟菜单') 'status bar reports the mock menu'
 Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'mock menu hides the column header'
+Check (-not [Probe]::Visible($tree)) 'simple mode stays single-pane with a target loaded'
+
+# drive the search box and confirm the virtual list reacts (needs rows)
+[Probe]::SetText($search, 'zzz-no-such-entry-zzz')
+Start-Sleep -Milliseconds 800
+$filtered = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+Write-Host "rows after nonsense filter: $filtered"
+Check ($filtered -eq 0) 'search filter narrows the list to zero'
+
+[Probe]::SetText($search, '')
+Start-Sleep -Milliseconds 800
+$restored = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+Write-Host "rows after clearing filter: $restored"
+Check ($restored -eq $fileRows) 'clearing the filter restores all rows'
 
 # ---- the mock menu must look like a popup, not a full-width table ---------
 $colW = [int][Probe]::MsgLP($list, 0x101D, [IntPtr]0, [IntPtr]0)   # LVM_GETCOLUMNWIDTH
@@ -315,19 +352,35 @@ if ($subIdx -ge 0) {
 }
 Remove-Item $dump -ErrorAction SilentlyContinue
 
-# switch to the registry detail view and back
-[Probe]::ClickButton($main, 1102)      # IDC_BTN_BASE + BTN_VIEW
-Start-Sleep -Milliseconds 2000
+# ---- 复杂模式: everything comes back, and it starts on the registry list ---
+[Probe]::ClickButton($main, 1112)      # IDC_BTN_BASE + BTN_MODE_COMPLEX
+Start-Sleep -Milliseconds 3000
+Write-Host "complex mode: tree visible = $([Probe]::Visible($tree))"
+Check ([Probe]::Visible($tree))          'complex mode shows the scope tree'
+Check (Vis 2)                            'complex mode shows the view toggle'
+Check ((Vis 3) -and (Vis 7) -and (Vis 8) -and (Vis 10)) 'complex mode shows 刷新/删除/备份/经典菜单'
+Check ((Checked 12) -eq 1) '复杂模式 button becomes checked'
+Check ((Checked 11) -eq 0) '简单模式 button is unchecked'
+
 $techRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
 $dtxt2 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
 Write-Host "registry view rows: $techRows"
-Check ($techRows -gt 0) 'registry view lists entries'
+Check ($techRows -gt 0) 'complex mode lists registry entries'
 Check ($dtxt2 -match '合并的注册表来源') 'registry view explains the merged sources'
-Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) 'registry view shows column headers'
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) 'complex mode defaults to the registry list'
+
+# and the view can still be switched inside complex mode
+[Probe]::ClickButton($main, 1102)      # IDC_BTN_BASE + BTN_VIEW
+Start-Sleep -Milliseconds 9000
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'view toggle still reaches the mock menu'
 
 [Probe]::ClickButton($main, 1102)
-Start-Sleep -Milliseconds 9000
-Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'toggling back returns to the mock menu'
+Start-Sleep -Milliseconds 2000
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) 'view toggle goes back to the registry list'
+
+$uiTxt = if (Test-Path $uiFile) { [IO.File]::ReadAllText($uiFile, [Text.Encoding]::Unicode) } else { '' }
+Write-Host "ui.txt: '$uiTxt'"
+Check ($uiTxt -match 'complex') 'the mode choice is remembered on disk'
 
 [Probe]::SendTarget($main, $env:WINDIR)
 Start-Sleep -Milliseconds 5000
@@ -386,7 +439,34 @@ if ($dlg -ne [IntPtr]::Zero) { [Probe]::CloseWindow($dlg); Start-Sleep -Seconds 
 $proc.Refresh()
 Check (-not $proc.HasExited) 'app survives the picker'
 
+# ---- the remembered mode must survive a restart, and 简单模式 must still work
+[Probe]::ClickButton($main, 1111)      # back to 简单模式
+Start-Sleep -Milliseconds 3000
+Check (-not [Probe]::Visible($tree)) 'switching back to 简单模式 hides the tree again'
+Start-Sleep -Milliseconds 9000         # the worker re-dumps the real menu
+Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) '简单模式 returns to the mock menu'
+$uiTxt = if (Test-Path $uiFile) { [IO.File]::ReadAllText($uiFile, [Text.Encoding]::Unicode) } else { '' }
+Check ($uiTxt -match 'simple') 'the simple-mode choice is remembered too'
+
+[Probe]::ClickButton($main, 1112)
+Start-Sleep -Milliseconds 2000
 $proc.Kill()
+Start-Sleep -Milliseconds 700
+$proc = Start-Process -FilePath $Exe -PassThru
+Start-Sleep -Seconds $WaitSeconds
+$proc.Refresh()
+$main = $proc.MainWindowHandle
+$kids = [Probe]::Children($main)
+$tree = ($kids | Where-Object { $_.Cls -eq 'SysTreeView32' } | Select-Object -First 1).H
+Write-Host "restarted in complex mode: tree visible = $([Probe]::Visible($tree))"
+Check ([Probe]::Visible($tree)) '复杂模式 is restored after a restart'
+
+# leave the app the way a first-time user finds it
+[Probe]::ClickButton($main, 1111)
+Start-Sleep -Milliseconds 2000
+Check (-not [Probe]::Visible($tree)) 'and it can go back to 简单模式'
+$proc.Kill()
+
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host "all UI checks passed" -ForegroundColor Green
