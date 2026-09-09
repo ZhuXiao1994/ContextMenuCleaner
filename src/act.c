@@ -120,6 +120,13 @@ static int split_fields(WCHAR *line, WCHAR *fields[], int maxf)
 
 /* --------------------------------------------------------- .reg export */
 
+/* A .reg file is UTF-16LE, so wide characters must be appended raw, not
+ * UTF-8 encoded (buf_addw would do the latter). */
+static void add_w16(Buf *b, const WCHAR *s)
+{
+    buf_add(b, s, wlen(s) * sizeof(WCHAR));
+}
+
 static void hex_byte(WCHAR *t, unsigned v)
 {
     static const WCHAR dig[] = L"0123456789abcdef";
@@ -132,10 +139,10 @@ static void reg_escape(Buf *b, const WCHAR *s)
 {
     for (; s && *s; s++) {
         WCHAR t[2];
-        if (*s == L'\\') { buf_addw(b, L"\\\\"); continue; }
-        if (*s == L'"')  { buf_addw(b, L"\\\""); continue; }
+        if (*s == L'\\') { add_w16(b, L"\\\\"); continue; }
+        if (*s == L'"')  { add_w16(b, L"\\\""); continue; }
         t[0] = *s; t[1] = 0;
-        buf_addw(b, t);
+        add_w16(b, t);
     }
 }
 
@@ -143,11 +150,11 @@ static void reg_hex(Buf *b, const BYTE *data, DWORD cb, const WCHAR *prefix)
 {
     DWORD i;
     WCHAR t[4];
-    buf_addw(b, prefix);
+    add_w16(b, prefix);
     for (i = 0; i < cb; i++) {
         hex_byte(t, data[i]);
-        if (i) buf_addw(b, L",");
-        buf_addw(b, t);
+        if (i) add_w16(b, L",");
+        add_w16(b, t);
     }
 }
 
@@ -162,7 +169,9 @@ static void export_values(Buf *b, HKEY h)
 
         if (r == ERROR_NO_MORE_ITEMS || r != ERROR_SUCCESS) break;
 
-        data = (BYTE *)xalloc(cb + 4);
+        /* Zero-filled: an empty REG_SZ reports cb == 0 and the second call then
+         * writes nothing, so the buffer itself must be the NUL terminator. */
+        data = (BYTE *)xzalloc(cb + 8);
         cch = 512;
         if (RegEnumValueW(h, i, name, &cch, NULL, &type, data, &cb) != ERROR_SUCCESS) {
             xfree(data);
@@ -171,15 +180,15 @@ static void export_values(Buf *b, HKEY h)
         }
         i++;
 
-        if (*name) { buf_addw(b, L"\""); reg_escape(b, name); buf_addw(b, L"\""); }
-        else buf_addw(b, L"@");
-        buf_addw(b, L"=");
+        if (*name) { add_w16(b, L"\""); reg_escape(b, name); add_w16(b, L"\""); }
+        else add_w16(b, L"@");
+        add_w16(b, L"=");
 
         switch (type) {
         case REG_SZ:
-            buf_addw(b, L"\"");
+            add_w16(b, L"\"");
             reg_escape(b, (const WCHAR *)data);
-            buf_addw(b, L"\"");
+            add_w16(b, L"\"");
             break;
         case REG_EXPAND_SZ:
             reg_hex(b, data, cb, L"hex(2):");
@@ -190,7 +199,7 @@ static void export_values(Buf *b, HKEY h)
                 WCHAR t[24];
                 memcpy(&v, data, 4);
                 wfmt(t, 24, L"dword:%08x", (unsigned)v);
-                buf_addw(b, t);
+                add_w16(b, t);
             }
             break;
         case REG_QWORD:
@@ -203,32 +212,34 @@ static void export_values(Buf *b, HKEY h)
             reg_hex(b, data, cb, L"hex:");
             break;
         }
-        buf_addw(b, L"\r\n");
+        add_w16(b, L"\r\n");
         xfree(data);
     }
 }
 
-static void export_key(Buf *b, HKEY root, const WCHAR *sub,
-                       const WCHAR *hive_name, REGSAM sam)
+/* open_sub is relative to `root`; disp_sub is the [HKEY_...] path shown. */
+static void export_key(Buf *b, HKEY root, const WCHAR *open_sub,
+                       const WCHAR *disp_sub, REGSAM sam)
 {
     HKEY h;
     DWORD i = 0;
-    WCHAR full[1200];
+    WCHAR full[1400];
 
-    if (RegOpenKeyExW(root, sub, 0, KEY_READ | sam, &h) != ERROR_SUCCESS) return;
+    if (RegOpenKeyExW(root, open_sub, 0, KEY_READ | sam, &h) != ERROR_SUCCESS) return;
 
-    wfmt(full, 1200, L"\r\n[%s\\%s]\r\n", hive_name, sub);
-    buf_addw(b, full);
+    wfmt(full, 1400, L"\r\n[%s]\r\n", disp_sub);
+    add_w16(b, full);
     export_values(b, h);
 
     for (;;) {
-        WCHAR name[512], child[1200];
+        WCHAR name[512], osub[1400], dsub[1400];
         DWORD cch = 512;
         LONG r = RegEnumKeyExW(h, i, name, &cch, NULL, NULL, NULL, NULL);
         if (r != ERROR_SUCCESS) break;
         i++;
-        wfmt(child, 1200, L"%s\\%s", sub, name);
-        export_key(b, root, child, hive_name, sam);
+        wfmt(osub, 1400, L"%s\\%s", open_sub, name);
+        wfmt(dsub, 1400, L"%s\\%s", disp_sub, name);
+        export_key(b, root, osub, dsub, sam);
     }
     RegCloseKey(h);
 }
@@ -236,23 +247,33 @@ static void export_key(Buf *b, HKEY root, const WCHAR *sub,
 BOOL act_backup(const EntryList *list, const Scope *sc, WCHAR *out_path, size_t cap)
 {
     Buf b;
-    WCHAR dir[MAX_PATH], stamp[32], path[MAX_PATH], rel[768], hive_name[64];
+    WCHAR dir[MAX_PATH], stamp[32], path[MAX_PATH];
     UINT i;
 
     buf_init(&b);
-    buf_add(&b, (const void *)L"\xFF\xFE", 2);
-    buf_addw(&b, L"Windows Registry Editor Version 5.00\r\n");
+    buf_add(&b, (const void *)L"\xFF\xFE", 2);   /* UTF-16LE BOM */
+    add_w16(&b, L"Windows Registry Editor Version 5.00\r\n");
 
     for (i = 0; i < list->n; i++) {
         Entry *e = list->v[i];
+        WCHAR rel[768], osub[1400], dsub[1400];
+
         if (e->kind == KIND_OPENWITH) continue;
         entry_keypath(e, rel, 768);
+        wfmt(osub, 1400, L"%s\\%s", hive_path(e->hive), rel);
+
         switch (e->hive) {
-        case HIVE_HKCU:   wcpy(hive_name, 64, L"HKEY_CURRENT_USER\\Software\\Classes"); break;
-        case HIVE_HKLM64: wcpy(hive_name, 64, L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes"); break;
-        default:          wcpy(hive_name, 64, L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\Wow6432Node"); break;
+        case HIVE_HKCU:
+            wfmt(dsub, 1400, L"HKEY_CURRENT_USER\\Software\\Classes\\%s", rel);
+            break;
+        case HIVE_HKLM64:
+            wfmt(dsub, 1400, L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\%s", rel);
+            break;
+        default:
+            wfmt(dsub, 1400, L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\%s", rel);
+            break;
         }
-        export_key(&b, hive_root(e->hive), rel, hive_name, hive_sam(e->hive));
+        export_key(&b, hive_root(e->hive), osub, dsub, hive_sam(e->hive));
     }
 
     act_backup_dir(dir, MAX_PATH);
@@ -375,8 +396,13 @@ BOOL act_delete(Entry *e, WCHAR *err, size_t cap)
 
     buf_init(&b);
     buf_add(&b, (const void *)L"\xFF\xFE", 2);
-    buf_addw(&b, L"Windows Registry Editor Version 5.00\r\n");
-    export_key(&b, HKEY_CURRENT_USER, rel, L"HKEY_CURRENT_USER\\Software\\Classes", KEY_WOW64_64KEY);
+    add_w16(&b, L"Windows Registry Editor Version 5.00\r\n");
+    {
+        WCHAR osub[1400], dsub[1400];
+        wfmt(osub, 1400, L"%s\\%s", hive_path(HIVE_HKCU), rel);
+        wfmt(dsub, 1400, L"HKEY_CURRENT_USER\\Software\\Classes\\%s", rel);
+        export_key(&b, HKEY_CURRENT_USER, osub, dsub, KEY_WOW64_64KEY);
+    }
     act_backup_dir(dir, MAX_PATH);
     now_compact(stamp, 32);
     wfmt(path, MAX_PATH, L"%s\\deleted-%s.reg", dir, stamp);

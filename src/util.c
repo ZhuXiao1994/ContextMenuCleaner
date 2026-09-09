@@ -356,7 +356,7 @@ void now_compact(WCHAR *out, size_t cap)
 {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wfmt(out, cap, L"%d%d%d-%d%d%d",
+    wfmt(out, cap, L"%d%02d%02d-%02d%02d%02d",
          (int)st.wYear, (int)st.wMonth, (int)st.wDay,
          (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
 }

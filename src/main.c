@@ -197,7 +197,18 @@ static int run_selftest(const WCHAR *outfile)
         HANDLE hf = CreateFileW(backup, GENERIC_READ, FILE_SHARE_READ, NULL,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(hf != INVALID_HANDLE_VALUE, L"backup file exists");
-        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        if (hf != INVALID_HANDLE_VALUE) {
+            WCHAR *raw;
+            DWORD size = GetFileSize(hf, NULL), rd = 0;
+            raw = (WCHAR *)xalloc(size + 2);
+            ReadFile(hf, raw, size, &rd, NULL);
+            raw[rd / sizeof(WCHAR)] = 0;
+            CloseHandle(hf);
+            CHECK(wcontains_i(raw, L"RkmSelfTest"), L"backup contains the exported key");
+            CHECK(wcontains_i(raw, L"[HKEY_CURRENT_USER\\Software\\Classes"), L"backup has a valid HKEY header");
+            CHECK(wcontains_i(raw, L"echo hello"), L"backup contains the command value");
+            xfree(raw);
+        }
     }
 
     /* --- undo (should re-enable) -------------------------------------- */
