@@ -197,6 +197,16 @@ Start-Sleep -Milliseconds 500
 $uiFile = Join-Path $env:LOCALAPPDATA 'RightKeyManager\ui.txt'
 Remove-Item $uiFile -Force -ErrorAction SilentlyContinue
 
+# off.txt holds the menu items the user switched off, and the app reads it once
+# at start up. This probe switches items off as well, so park it *before* the app
+# starts: the probe must not add to the user's list, and the user's own records
+# (any of them can match this target) must not skew the row counts here.
+$offFile = Join-Path $env:LOCALAPPDATA 'RightKeyManager\off.txt'
+$offBak  = Join-Path $env:TEMP 'rkm-probe-off.bak'
+Remove-Item $offBak -Force -ErrorAction SilentlyContinue
+if (Test-Path $offFile) { Copy-Item $offFile $offBak -Force }
+Remove-Item $offFile -Force -ErrorAction SilentlyContinue
+
 $proc = Start-Process -FilePath $Exe -PassThru
 Start-Sleep -Seconds $WaitSeconds
 $proc.Refresh()
@@ -491,6 +501,56 @@ if ($subIdx -ge 0) {
     Check ((Get-ItemProperty -Path $verbKey -Name 'LegacyDisable' -ErrorAction SilentlyContinue) -ne $null) `
           'LegacyDisable really landed in the registry'
 
+    # ---- the switched-off item must survive a reload ------------------------
+    # The shell drops a disabled item from its menu, so after a reload its row
+    # would be gone for good and the user could never switch it back on. The app
+    # remembers where it sat (off.txt) and puts a grey row back in that place.
+    $offTxt = if (Test-Path $offFile) { [IO.File]::ReadAllText($offFile, [Text.Encoding]::Unicode) } else { '' }
+    Write-Host "off.txt: '$offTxt'"
+    Check ($offTxt -match '界面探测项') 'the switched-off item is remembered on disk'
+    Check ($offTxt -match 'RkmUiVerb')  'the record names the registry key it came from'
+
+    # A restart is the strongest form of "load it again": nothing of the old list
+    # survives, so the row can only come back from that file.
+    $proc.Kill()
+    Start-Sleep -Milliseconds 800
+    $proc = Start-Process -FilePath $Exe -PassThru
+    Start-Sleep -Seconds $WaitSeconds
+    $proc.Refresh()
+    $main = $proc.MainWindowHandle
+    $kids = [Probe]::Children($main)
+    $tree = ($kids | Where-Object { $_.Cls -eq 'SysTreeView32' } | Select-Object -First 1).H
+    $list = ($kids | Where-Object { $_.Cls -eq 'SysListView32' } | Select-Object -First 1).H
+    $edits = $kids | Where-Object { $_.Cls -eq 'Edit' }
+    $search = ($edits | Where-Object { $_.Id -eq 1004 } | Select-Object -First 1).H
+    $detail = ($edits | Where-Object { $_.Id -eq 1003 } | Select-Object -First 1).H
+    $targetlabel = ($kids | Where-Object { $_.Id -eq 1007 } | Select-Object -First 1).H
+    $statuslabel = ($kids | Where-Object { $_.Id -eq 1005 } | Select-Object -First 1).H
+    Check ($main -ne [IntPtr]::Zero) 'the restarted app came back with a window'
+
+    [Probe]::SendTarget($main, $tmpFile)           # point it at the same file
+    Start-Sleep -Milliseconds 600
+    [void](Wait-Load 180)
+    $rowsRe = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    $stRe = [Probe]::Text($statuslabel)
+    Write-Host "after a restart: rows $rowsRe (the shell's menu has $($m2.Count))"
+    Check ($rowsRe -eq $probeRows) 'after a restart the switched-off item is listed again'
+    Check ($stRe -match '已关闭') 'the status bar counts the items this app switched off'
+
+    # The shell's ordering varies run to run, so find the kept row by filtering
+    # instead of assuming an index: only the kept row still carries its name.
+    [Probe]::SetText($search, '界面探测项')
+    Start-Sleep -Milliseconds 600
+    Check (([Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)) -eq 1) `
+          'the switched-off item is the only row matching its name'
+    $sel = Click-Row 0
+    Check ($sel -eq 0) 'the remembered row is selectable'
+    $dRe = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    Write-Host "remembered row: $($dRe.Substring(0, [Math]::Min(150, $dRe.Length)))"
+    Check ($dRe -match 'RkmUiVerb') 'the remembered row still points at our registry verb'
+    Check ($dRe -match '已禁用') 'the remembered row is still marked 已禁用'
+    Check ($dRe -match '不在真实菜单里') 'the detail pane says this row is not from the shell menu'
+
     # 撤销 also has to avoid the reload: it re-reads the registry and re-attaches
     # the rows to the new entries, keeping the list (and the selection) as it is.
     [Probe]::ClickButton($main, 1109)              # IDC_BTN_BASE + BTN_UNDO
@@ -498,15 +558,23 @@ if ($subIdx -ge 0) {
     $mb = [Probe]::FindDialog($proc.Id)
     if ($mb -ne [IntPtr]::Zero) { [Probe]::CloseWindow($mb); Start-Sleep -Milliseconds 1500 }
     $dU = ([Probe]::Text($detail) -replace "`r`n", ' | ')
-    $rowsU = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
-    Write-Host "undo dialog: $mb  rows: $rowsU  detail: $($dU.Substring(0, [Math]::Min(90, $dU.Length)))"
+    Write-Host "undo dialog: $mb  detail: $($dU.Substring(0, [Math]::Min(90, $dU.Length)))"
     Check ($mb -ne [IntPtr]::Zero) '撤销 reports what it undid'
     Check ($dU -match '状态: 启用') '撤销 restores the item without reloading the menu'
-    Check ($rowsU -eq $beforeRows) '撤销 keeps the list as it is'
+    Check ($dU -match '已经恢复') 'the detail pane explains the row is only waiting for a refresh'
     Check ((Get-ItemProperty -Path $verbKey -Name 'LegacyDisable' -ErrorAction SilentlyContinue) -eq $null) `
           '撤销 removed LegacyDisable again'
+    [Probe]::SetText($search, '')
+    Start-Sleep -Milliseconds 400
+    $rowsU = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    Check ($rowsU -eq $beforeRows) '撤销 keeps the list as it is'
 
-    [Probe]::ClickButton($main, 1104)              # 禁用 again, for the 启用 path
+    # 禁用 again, for the 启用 path: the row is still the kept one, so find it by
+    # name again, switch it off and back on.
+    [Probe]::SetText($search, '界面探测项')
+    Start-Sleep -Milliseconds 500
+    $sel = Click-Row 0
+    [Probe]::ClickButton($main, 1104)              # IDC_BTN_BASE + BTN_DISABLE
     Start-Sleep -Milliseconds 1200
     [Probe]::ClickButton($main, 1105)              # IDC_BTN_BASE + BTN_ENABLE
     Start-Sleep -Milliseconds 1500
@@ -514,12 +582,34 @@ if ($subIdx -ge 0) {
     $d2 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
     Check ($stEna -match '已启用') 'the status bar reports the item as enabled again'
     Check ($d2 -notmatch '灰色') 'the grey note disappears after 启用'
+    Check ($d2 -match '已经恢复') 'the detail pane explains the row is only waiting for a refresh'
     Check ((Get-ItemProperty -Path $verbKey -Name 'LegacyDisable' -ErrorAction SilentlyContinue) -eq $null) `
           'LegacyDisable is gone from the registry again'
+    [Probe]::SetText($search, '')
+    Start-Sleep -Milliseconds 400
+
+    # and once the menu is read again the item is a real menu row once more: the
+    # row the app added back must be replaced by the one the shell produces.
+    [Probe]::SendTarget($main, $tmpFile)
+    [void](Wait-Load 180)
+    $rowsFin = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    [Probe]::SetText($search, '界面探测项')
+    Start-Sleep -Milliseconds 500
+    $sel = Click-Row 0
+    $dFin = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+    Write-Host "after re-enable + reload: rows $rowsFin, detail: $($dFin.Substring(0, [Math]::Min(90, $dFin.Length)))"
+    Check ($rowsFin -eq $probeRows) 'the re-enabled item is a real menu row again (no duplicate)'
+    Check ($dFin -match '状态: 启用') 'the row reads as enabled after the reload'
+    Check ($dFin -notmatch '不在真实菜单里') 'the remembered row is gone once the shell lists the item'
+    [Probe]::SetText($search, '')
+    Start-Sleep -Milliseconds 300
 
     Remove-Item $extKey, $progKey -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $tmpFile, $dump2 -Force -ErrorAction SilentlyContinue
     if (Test-Path $journalBak) { Copy-Item $journalBak $journal -Force; Remove-Item $journalBak -Force }
+    # off.txt exactly as the user had it (or gone, if they had none)
+    if (Test-Path $offBak) { Copy-Item $offBak $offFile -Force; Remove-Item $offBak -Force }
+    else { Remove-Item $offFile -Force -ErrorAction SilentlyContinue }
 }
 Remove-Item $dump -ErrorAction SilentlyContinue
 

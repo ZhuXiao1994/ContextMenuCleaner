@@ -15,6 +15,7 @@
 #include "osver.h"
 #include "pick.h"
 #include "menu.h"
+#include "offcache.h"
 #include <commctrl.h>
 #include <shellapi.h>
 
@@ -493,6 +494,25 @@ static const WCHAR g_off_note[] =
     L"\r\n本程序已经把它关掉了：真实右键菜单里不再显示它。\r\n"
     L"这一行留在列表里（灰色）只是为了让你随时能点「启用」恢复。\r\n";
 
+/* The same, for a row this app had to add back: the shell's menu does not list
+ * it any more, so a reload would have lost it (see offcache.h). */
+static const WCHAR g_keep_note[] =
+    L"\r\n这一行不在真实菜单里 —— 因为你把它关掉了，资源管理器不再显示它。\r\n"
+    L"本程序把它补回原来的位置（灰色），这样重新加载后你仍然可以点「启用」放回去。\r\n";
+
+/* ...and for one the user already switched back on while the list still comes
+ * from the older dump. */
+static const WCHAR g_back_note[] =
+    L"\r\n这一项已经恢复了，但当前列表还是上一次读取的结果，里面没有它。\r\n"
+    L"本程序先替它留着这一行；点「刷新」重新读取菜单，它就会回到真实的位置。\r\n";
+
+/* Which note belongs under this row, if any. */
+static const WCHAR *row_note(const MenuRow *r)
+{
+    if (!(r->flags & MR_OFF)) return (r->flags & MR_KEPT) ? g_back_note : NULL;
+    return (r->flags & MR_KEPT) ? g_keep_note : g_off_note;
+}
+
 static void show_entry_detail(Entry *e, const WCHAR *extra)
 {
     WCHAR buf[3200], st[80], path[1200];
@@ -604,14 +624,24 @@ static const WCHAR *indent_for(UINT depth)
 static void detail_menu_summary(void)
 {
     WCHAR buf[2400], line[400];
-    UINT i, mapped = 0;
+    UINT i, mapped = 0, kept = 0;
 
-    for (i = 0; i < g_rows_n; i++) if (g_rows[i].entry >= 0) mapped++;
+    for (i = 0; i < g_rows_n; i++) {
+        if (g_rows[i].entry >= 0) mapped++;
+        if (g_rows[i].flags & MR_KEPT) kept++;
+    }
 
     wfmt(buf, 2400, L"目标：%s\r\n模拟菜单：%u 项，其中 %u 项能定位到注册表键。\r\n\r\n",
-         g_target, g_rows_n, mapped);
+         g_target, g_rows_n - kept, mapped);
     wcat(buf, 2400, L"这个列表是让系统自己把菜单搭出来的，所以名称、顺序、分隔线和\r\n");
     wcat(buf, 2400, L"真实右键菜单一致。选中一项即可查看来源并禁用。\r\n");
+
+    if (kept) {
+        wfmt(line, 400,
+             L"\r\n另有 %u 项是你关掉的：真实菜单里已经没有它们了，本程序按原来的\r\n"
+             L"位置补上了灰色的一行，随时可以点「启用」放回去。\r\n", kept);
+        wcat(buf, 2400, line);
+    }
 
     if (os_is_win11() && !act_classic_menu_enabled())
         wcat(buf, 2400, L"\r\nWin11 新式菜单下，这些项出现在「显示更多选项」里。\r\n");
@@ -619,10 +649,13 @@ static void detail_menu_summary(void)
     if (g_rows_n) {
         wcat(buf, 2400, L"\r\n菜单内容：\r\n");
         for (i = 0; i < g_rows_n; i++) {
+            const WCHAR *tail;
+
             if (g_rows[i].flags & MR_SEP) continue;
+            tail = (g_rows[i].flags & MR_KEPT) ? L"   (已关闭，本程序补的)"
+                 : (g_rows[i].entry >= 0 || g_rows[i].handler[0]) ? L"" : L"   (系统项)";
             wfmt(line, 400, L"    %s%s%s\r\n", indent_for(g_rows[i].depth),
-                 g_rows[i].text,
-                 (g_rows[i].entry >= 0 || g_rows[i].handler[0]) ? L"" : L"   (系统项)");
+                 g_rows[i].text, tail);
             wcat(buf, 2400, line);
         }
     }
@@ -649,7 +682,7 @@ static void update_detail(void)
         if (g_job.active) { detail_loading(); return; }
         if (!r) { detail_menu_summary(); return; }
         if (r->flags & MR_SEP) { SetWindowTextW(g_detail, L""); return; }
-        if (e) { show_entry_detail(e, (r->flags & MR_OFF) ? g_off_note : NULL); return; }
+        if (e) { show_entry_detail(e, row_note(r)); return; }
         {
             Entry *h = find_handler_entry(r->handler);
             if (h) { detail_handler_row(r, h); return; }
@@ -690,7 +723,6 @@ static void update_buttons(void)
 }
 
 /* ------------------------------------------------------------- scanning */
-
 /* An owner-data list keeps its selection across LVM_SETITEMCOUNT, so a reload
  * would otherwise leave a stale row selected (and hide the target summary). */
 static void clear_list_selection(void)
@@ -869,6 +901,173 @@ static void apply_view_style(void)
     }
 }
 
+/* ------------------------------------------------- items we switched off */
+
+/* The shell builds the menu, and it does not list what it will not run: after a
+ * reload an item this app switched off is simply gone, together with the only
+ * convenient way to switch it back on. offcache remembers the text and the place
+ * each switched-off item had, and this puts that row back - grey, in the spot it
+ * used to occupy, still selectable, so 「启用」 keeps working after any reload. */
+
+/* One remembered row, plus the row it has to be inserted in front of. */
+typedef struct {
+    MenuRow row;
+    WCHAR   after[200];
+} OffAdd;
+
+static int entry_index(const Entry *e)
+{
+    UINT i;
+    for (i = 0; i < g_entries.n; i++) if (g_entries.v[i] == e) return (int)i;
+    return -1;
+}
+
+/* Rows this app added back are not evidence about what the shell's menu holds. */
+static BOOL row_is_ours(const MenuRow *r)
+{
+    return (r->flags & (MR_SEP | MR_KEPT)) != 0;
+}
+
+/* Is this item in the menu the shell just built? */
+static BOOL menu_has_entry(int idx, const Entry *e, const WCHAR *text)
+{
+    UINT i;
+    for (i = 0; i < g_rows_n; i++) {
+        MenuRow *r = &g_rows[i];
+        if (row_is_ours(r)) continue;
+        if (r->entry == idx) return TRUE;
+        if (text[0] && wequal_i(r->text, text)) return TRUE;
+        if (e->kind == KIND_SHELLEX && e->clsid[0] && r->handler[0] &&
+            wequal_i(r->handler, e->clsid)) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Find a live row this remembered item used to sit in front of... */
+static int anchor_row(const WCHAR *after)
+{
+    UINT i;
+    if (!after[0]) return -1;
+    for (i = 0; i < g_rows_n; i++) {
+        MenuRow *r = &g_rows[i];
+        if (row_is_ours(r) || r->depth > 0) continue;
+        if (wequal_i(r->text, after)) return (int)i;
+    }
+    return -1;
+}
+
+/* One row per remembered item that the shell's menu does not contain. */
+static UINT collect_off_rows(OffAdd **out)
+{
+    OffAdd *v = NULL;
+    UINT n = 0, cap = 0, i;
+
+    *out = NULL;
+    for (i = 0; i < off_count(); i++) {
+        const OffRow *o = off_at(i);
+        Entry *e = el_find(&g_entries, o->kind, o->owner, o->name);
+        int idx;
+        OffAdd a;
+
+        if (!e || !o->text[0]) continue;         /* the key itself is gone */
+        idx = entry_index(e);
+        if (idx < 0) continue;
+        if (menu_has_entry(idx, e, o->text)) continue;
+
+        if (n == cap) {
+            cap = cap ? cap * 2 : 8;
+            v = (OffAdd *)xrealloc(v, (size_t)cap * sizeof(OffAdd));
+        }
+        memset(&a, 0, sizeof(a));
+        wcpy(a.row.text, 200, o->text);
+        wcpy(a.row.verb, 80, e->kind == KIND_VERB ? e->name : L"");
+        if (e->kind == KIND_SHELLEX && e->clsid[0]) wcpy(a.row.handler, 48, e->clsid);
+        a.row.flags = MR_KEPT;
+        a.row.depth = 0;
+        a.row.parent = -1;
+        a.row.entry = idx;
+        wcpy(a.after, 200, o->after);
+        v[n++] = a;
+    }
+    *out = v;
+    return n;
+}
+
+/* Rebuild the row list with the switched-off items merged back in. Called after
+ * every load and after every re-scan, so it has to be idempotent: the rows it
+ * added last time are dropped here and rebuilt from the cache. */
+static void merge_off_rows(void)
+{
+    OffAdd *add;
+    MenuRow *dst, sep;
+    UINT add_n, i, k, kept_n = 0, dst_n = 0, cap;
+    UINT *map, *anchor;
+    BOOL *used, tail = FALSE;
+
+    add_n = collect_off_rows(&add);
+
+    for (i = 0; i < g_rows_n; i++)
+        if (!(g_rows[i].flags & MR_KEPT)) kept_n++;
+
+    if (!add_n && kept_n == g_rows_n) { xfree(add); return; }
+
+    cap = kept_n + add_n + 1;
+    dst    = (MenuRow *)xzalloc((size_t)cap * sizeof(MenuRow));
+    map    = (UINT *)xzalloc((g_rows_n ? g_rows_n : 1) * sizeof(UINT));
+    anchor = (UINT *)xzalloc((add_n ? add_n : 1) * sizeof(UINT));
+    used   = (BOOL *)xzalloc((add_n ? add_n : 1) * sizeof(BOOL));
+
+    /* Where does each remembered item belong? Resolved against the rows the
+     * shell produced, before anything is inserted. */
+    for (k = 0; k < add_n; k++) anchor[k] = (UINT)anchor_row(add[k].after);
+
+    memset(&sep, 0, sizeof(sep));
+    sep.flags = MR_SEP;
+
+    for (i = 0; i < g_rows_n; i++) {
+        MenuRow *r = &g_rows[i];
+
+        if (r->flags & MR_KEPT) continue;
+
+        /* Everything that used to sit in front of this row goes before it, in
+         * the order it was remembered. Rows the shell adds on its own move the
+         * anchor around, which is why this is a text match and can fail: the
+         * fallback below still shows the item. */
+        for (k = 0; k < add_n; k++) {
+            if (used[k] || anchor[k] != i) continue;
+            dst[dst_n++] = add[k].row;
+            used[k] = TRUE;
+        }
+        map[i] = dst_n;
+        dst[dst_n++] = *r;
+    }
+
+    /* Remembered items whose place is gone: the row they sat in front of was
+     * deleted, or they were the last row. Keep them, at the end, apart. */
+    for (k = 0; k < add_n; k++) {
+        if (used[k]) continue;
+        if (!tail) {
+            if (dst_n && !(dst[dst_n - 1].flags & MR_SEP)) dst[dst_n++] = sep;
+            tail = TRUE;
+        }
+        dst[dst_n++] = add[k].row;
+    }
+
+    /* A row inserted in the middle moves every row under it, and a submenu child
+     * points at its parent by index. */
+    for (i = 0; i < dst_n; i++)
+        if (dst[i].parent >= 0 && (UINT)dst[i].parent < g_rows_n)
+            dst[i].parent = (int)map[dst[i].parent];
+
+    xfree(map);
+    xfree(anchor);
+    xfree(used);
+    xfree(add);
+    xfree(g_rows);
+    g_rows = dst;
+    g_rows_n = dst_n;
+}
+
 /* Re-read the registry for the current scope and re-attach the menu rows to the
  * new entries. 撤销 changes keys behind our back, so the entry list has to be
  * rebuilt - but the menu itself is unchanged, so the user should not have to
@@ -883,8 +1082,10 @@ static void refresh_entries(void)
     if (g_view_menu) {
         for (i = 0; i < g_rows_n; i++) {
             if (g_rows[i].depth > 0) continue;      /* only top rows have keys */
+            if (g_rows[i].flags & MR_KEPT) continue;/* ours: rebuilt below    */
             g_rows[i].entry = map_row(&g_rows[i]);
         }
+        merge_off_rows();
     }
     refresh_row_state();
 
@@ -895,6 +1096,46 @@ static void refresh_entries(void)
     update_target_label();
     update_detail();
     update_buttons();
+}
+
+/* Before switching something off, write down where its rows sat (offcache.h).
+ * For a COM handler that is every row it contributed, and their anchors have to
+ * skip each other: none of them will be in the next menu either. */
+static BOOL row_owned_by(const MenuRow *r, int idx, const Entry *e)
+{
+    if (r->flags & (MR_SEP | MR_KEPT)) return FALSE;
+    if (r->depth > 0) return FALSE;             /* submenu children have no key */
+    if (r->entry == idx) return TRUE;
+    if (e->kind == KIND_SHELLEX && e->clsid[0] && r->handler[0] &&
+        wequal_i(r->handler, e->clsid)) return TRUE;
+    return FALSE;
+}
+
+static void remember_off(Entry *e)
+{
+    UINT own[64], n = 0, i, j, t;
+    int idx = entry_index(e);
+
+    if (!g_view_menu || !g_rows_n || idx < 0) return;
+
+    for (i = 0; i < g_rows_n && n < 64; i++)
+        if (row_owned_by(&g_rows[i], idx, e)) own[n++] = i;
+
+    for (i = 0; i < n; i++) {
+        WCHAR after[200];
+        BOOL mine;
+
+        after[0] = 0;
+        for (j = own[i] + 1; j < g_rows_n; j++) {
+            mine = FALSE;
+            for (t = 0; t < n; t++) if (own[t] == j) { mine = TRUE; break; }
+            if (mine || (g_rows[j].flags & (MR_SEP | MR_KEPT)) || g_rows[j].depth > 0)
+                continue;
+            wcpy(after, 200, g_rows[j].text);
+            break;
+        }
+        off_remember(e, g_rows[own[i]].text, after);
+    }
 }
 
 /* --------------------------------------------------- asynchronous loading */
@@ -1192,6 +1433,10 @@ static void menu_job_finish(void)
         return;
     }
 
+    /* Put the rows of everything this app switched off back where they were: the
+     * shell no longer lists those items, so without this the user could not
+     * switch them on again after a reload. */
+    merge_off_rows();
     refresh_row_state();            /* items switched off earlier stay greyed */
     apply_view_style();
     clear_list_selection();
@@ -1436,7 +1681,14 @@ static void do_action(int btn)
         case BTN_DELETE:  ok = act_delete(e, err, 512); break;
         default: break;
         }
-        if (ok) done++;
+        if (ok) {
+            done++;
+            /* Remember where it sat, so a later load can show the row again
+             * (offcache.h) - otherwise the shell would drop it for good. */
+            if (btn == BTN_DISABLE ||
+                (btn == BTN_BLOCK && (e->state & SB_BLOCKED)))
+                remember_off(e);
+        }
         else if (err[0] && !any_err) { any_err = TRUE; wcpy(first_err, 512, err); }
     }
 
@@ -2046,6 +2298,7 @@ int ui_run(HINSTANCE inst, int show)
 
     /* 简单模式 is the default; the last choice is remembered in ui.txt. */
     apply_mode(mode_load(), FALSE);
+    off_load();                 /* what this app switched off last time */
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

@@ -10,6 +10,7 @@
 #include "act.h"
 #include "osver.h"
 #include "menu.h"
+#include "offcache.h"
 
 int ui_run(HINSTANCE inst, int show);
 
@@ -458,6 +459,62 @@ static int run_selftest(const WCHAR *outfile)
         DeleteFileW(file);
         reg_del_key(HIVE_HKCU, L".rkmselftest");
         reg_del_key(HIVE_HKCU, L"RkmSelfTest.ProgID");
+    }
+
+    /* --- off cache: a switched-off item must survive a restart ------------ */
+    /* The shell drops a switched-off item from its menu, so the app has to
+     * remember the row itself - otherwise a reload would take away the only
+     * convenient way to switch the item back on. */
+    {
+        WCHAR keep[MAX_PATH], live[MAX_PATH];
+        Entry fake;
+        const OffRow *r;
+        HANDLE hf;
+
+        off_file(live, MAX_PATH);
+        wfmt(keep, MAX_PATH, L"%s.selftest", live);
+        DeleteFileW(keep);
+        MoveFileW(live, keep);          /* the user's own list is not ours to lose */
+
+        memset(&fake, 0, sizeof(fake));
+        fake.kind = KIND_VERB;
+        wcpy(fake.owner, 200, L"*");
+        wcpy(fake.name, 80, L"RkmSelfTest");
+
+        CHECK(off_remember(&fake, L"自检项", L"打开(&O)"),
+              L"offcache remembers a switched-off item");
+        CHECK(off_count() == 1, L"offcache keeps exactly one record");
+        r = off_at(0);
+        CHECK(r && off_matches(r, &fake) && r->kind == KIND_VERB &&
+              wequal_i(r->text, L"自检项") && wequal_i(r->after, L"打开(&O)"),
+              L"the record holds the key, the menu text and the row it sat in front of");
+
+        off_remember(&fake, L"自检项", L"属性(&R)");
+        CHECK(off_count() == 1 && off_at(0) && wequal_i(off_at(0)->after, L"属性(&R)"),
+              L"switching the same item off again replaces its record");
+
+        fake.kind = KIND_SHELLEX;
+        off_remember(&fake, L"处理器项", L"");
+        CHECK(off_count() == 2 && !off_matches(off_at(0), &fake),
+              L"a COM handler keeps a record of its own");
+
+        hf = CreateFileW(live, GENERIC_READ, FILE_SHARE_READ, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, L"the records were written to off.txt");
+        if (hf != INVALID_HANDLE_VALUE) {
+            WCHAR *raw;
+            DWORD size = GetFileSize(hf, NULL), rd = 0;
+            raw = (WCHAR *)xalloc(size + 2);
+            ReadFile(hf, raw, size, &rd, NULL);
+            raw[rd / sizeof(WCHAR)] = 0;
+            CloseHandle(hf);
+            CHECK(wcontains_i(raw, L"RkmSelfTest") && wcontains_i(raw, L"自检项") &&
+                  wcontains_i(raw, L"处理器项"), L"both records are readable text on disk");
+            xfree(raw);
+        }
+
+        DeleteFileW(live);
+        MoveFileW(keep, live);
     }
 
 cleanup:

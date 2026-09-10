@@ -24,6 +24,9 @@
 #define MR_OFF      0x0010u   /* UI state only: switched off by this app    */
 #define MR_COLLAPSED 0x0100u  /* UI state only: this submenu is folded      */
 #define MR_FROMFOLDER 0x0020u /* read from the submenu's own source folder  */
+#define MR_KEPT     0x0040u   /* UI state only: not in the shell's menu any
+                               * more - the app added this row back so the
+                               * item can still be switched on (offcache.h)  */
 
 typedef struct {
     WCHAR text[200];    /* display text, '&' stripped                       */
