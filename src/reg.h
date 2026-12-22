@@ -36,6 +36,34 @@ BOOL reg_del_key(UINT hive, const WCHAR *sub);
 
 BOOL reg_list_subkeys(HKEY h, StrList *out);
 
+/* ---- absolute paths ------------------------------------------------------ *
+ * The "open with" history lives in HKCU\Software\Microsoft\Windows\CurrentVersion\
+ * Explorer\FileExts, which is outside the Classes root the rest of this file is
+ * pinned to. These entry points take a full path below `root`. Writes are still
+ * HKCU-only: passing any other root to the setters is an error, not a request.
+ */
+HKEY reg_open_abs(HKEY root, const WCHAR *full, BOOL write);
+BOOL reg_set_str_abs(HKEY root, const WCHAR *full, const WCHAR *name, const WCHAR *val);
+BOOL reg_del_value_abs(HKEY root, const WCHAR *full, const WCHAR *name);
+BOOL reg_del_key_abs(HKEY root, const WCHAR *full);
+
+/* Command line registered for a bare exe name under Classes\Applications\. */
+BOOL reg_app_command(const WCHAR *exe, WCHAR *out, DWORD cch);
+/* Same, restricted to a single hive (avoids cross-hive fallback when judging leftovers). */
+BOOL reg_app_command_hive(UINT hive, const WCHAR *exe, WCHAR *out, DWORD cch);
+
+/* Copy a key tree from src to dst within the same hive (HKCU in normal mode;
+ * HKLM only when elevated). Used to rename/toggle ShellNew safely. */
+BOOL reg_rename_key(UINT hive, const WCHAR *old_sub, const WCHAR *new_sub, BOOL allow_hklm);
+
+/* TRUE when the current process token is elevated (Administrator). */
+BOOL reg_is_elevated(void);
+
+/* Elevated HKLM write helpers: ONLY succeed when reg_is_elevated() is TRUE and
+ * ONLY under SOFTWARE\Classes\. Never called by normal unprivileged UI actions. */
+BOOL reg_del_value_elevated(UINT hive, const WCHAR *sub, const WCHAR *name);
+BOOL reg_del_key_elevated(UINT hive, const WCHAR *sub);
+
 /* Resolve a CLSID to its server DLL/EXE and human description. */
 void reg_resolve_clsid(const WCHAR *clsid, WCHAR *path_out, size_t path_cap,
                        WCHAR *desc_out, size_t desc_cap, BOOL *found);
@@ -44,6 +72,7 @@ void reg_resolve_clsid(const WCHAR *clsid, WCHAR *path_out, size_t path_cap,
 void reg_load_string(const WCHAR *raw, WCHAR *out, size_t cap);
 
 /* Is this CLSID in the per-user or machine shell-extension block list? */
+BOOL reg_machine_blocked(const WCHAR *clsid);
 BOOL reg_is_blocked(const WCHAR *clsid);
 BOOL reg_set_blocked(const WCHAR *clsid, const WCHAR *desc, BOOL blocked);
 

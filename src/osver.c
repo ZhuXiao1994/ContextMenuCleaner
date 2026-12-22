@@ -1,5 +1,6 @@
 #include "osver.h"
 #include "reg.h"
+#include "lang.h"
 
 #define WIN11_BUILD 22000u
 
@@ -55,9 +56,9 @@ const WCHAR *os_label(void)
     static WCHAR buf[80];
 
     probe();
-    if (g_build >= WIN11_BUILD)      wfmt(buf, 80, L"Windows 11 (build %u)", (unsigned)g_build);
-    else if (g_build >= 10240u)      wfmt(buf, 80, L"Windows 10 (build %u)", (unsigned)g_build);
-    else if (g_build)                wfmt(buf, 80, L"Windows (build %u)", (unsigned)g_build);
-    else                             wcpy(buf, 80, L"Windows (未知版本)");
+    if (g_build >= WIN11_BUILD)      wfmt(buf, 80, tr(ID_OS_WIN11), (unsigned)g_build);
+    else if (g_build >= 10240u)      wfmt(buf, 80, tr(ID_OS_WIN10), (unsigned)g_build);
+    else if (g_build)                wfmt(buf, 80, tr(ID_OS_WIN), (unsigned)g_build);
+    else                             wcpy(buf, 80, tr(ID_OS_UNKNOWN));
     return buf;
 }

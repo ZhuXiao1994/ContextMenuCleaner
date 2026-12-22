@@ -31,7 +31,15 @@ static void split_label(const WCHAR *raw, WCHAR *text, size_t tcap,
 
     if (acap) accel[0] = 0;
     while (*p && *p != L'\t') {
-        if (*p == L'&') { p++; continue; }
+        if (*p == L'&') {
+            p++;
+            /* "&&" in a Win32 menu is a literal '&', not an accelerator marker. */
+            if (*p == L'&') {
+                if (i + 1 < tcap) text[i++] = L'&';
+                p++;
+            }
+            continue;
+        }
         if (i + 1 < tcap) text[i++] = *p;
         p++;
     }
@@ -82,7 +90,7 @@ static void read_item(IContextMenu *cm, HMENU hm, int i,
 
     split_label(raw, text, tcap, NULL, 0);
     scrub(text);
-    if (mii.wID && cm) {
+    if (mii.wID >= 1 && mii.wID <= 0x7FFF && cm) {
         if (cm->lpVtbl->GetCommandString(cm, (UINT_PTR)(mii.wID - 1), GCS_VERBW,
                                          NULL, (LPSTR)verb, (UINT)vcap) != S_OK)
             verb[0] = 0;
@@ -140,51 +148,60 @@ BOOL handler_dump(const WCHAR *path, const WCHAR *outfile,
     if (h == INVALID_HANDLE_VALUE) { el_free(&ents); goto done; }
     put16h(h, L"\uFEFF");
 
-    for (i = 0; i < ents.n; i++) {
-        Entry *e = ents.v[i];
-        CLSID clsid;
-        IContextMenu *cm = NULL;
-        IShellExtInit *init = NULL;
-        HMENU hm;
-        WCHAR line[800];
-        int k, n;
+    {
+        StrList seen;
+        sl_init(&seen);
 
-        if (e->kind != KIND_SHELLEX || !e->clsid[0]) continue;
-        if (FAILED(CLSIDFromString(e->clsid, &clsid))) continue;
+        for (i = 0; i < ents.n; i++) {
+            Entry *e = ents.v[i];
+            CLSID clsid;
+            IContextMenu *cm = NULL;
+            IShellExtInit *init = NULL;
+            HMENU hm;
+            WCHAR line[800];
+            int k, n;
 
-        for (s = 0; s < skip_n; s++)
-            if (skip[s] && wequal_i(skip[s], e->clsid)) break;
-        if (s < skip_n) continue;
+            if (e->kind != KIND_SHELLEX || !e->clsid[0]) continue;
+            /* Deduplicate CLSIDs registered under multiple owners (*, AllFS, etc.). */
+            if (sl_contains_i(&seen, e->clsid)) continue;
+            sl_add(&seen, e->clsid);
+            if (FAILED(CLSIDFromString(e->clsid, &clsid))) continue;
 
-        /* marker first, so a crash here still names the culprit */
-        wfmt(line, 800, L"P|%s\r\n", e->clsid);
-        put16h(h, line);
+            for (s = 0; s < skip_n; s++)
+                if (skip[s] && wequal_i(skip[s], e->clsid)) break;
+            if (s < skip_n) continue;
 
-        hm = CreatePopupMenu();
-        if (!hm) continue;
+            /* marker first, so a crash here still names the culprit */
+            wfmt(line, 800, L"P|%s\r\n", e->clsid);
+            put16h(h, line);
 
-        if (SUCCEEDED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER,
-                                       &IID_IContextMenu, (void **)&cm))) {
-            if (SUCCEEDED(cm->lpVtbl->QueryInterface(cm, &IID_IShellExtInit,
-                                                     (void **)&init)) && init) {
-                HKEY hk = NULL;
-                RegOpenKeyExW(HKEY_CLASSES_ROOT, e->owner, 0, KEY_READ, &hk);
-                init->lpVtbl->Initialize(init, NULL, pdt, hk);
-                if (hk) RegCloseKey(hk);
-                init->lpVtbl->Release(init);
+            hm = CreatePopupMenu();
+            if (!hm) continue;
+
+            if (SUCCEEDED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER,
+                                           &IID_IContextMenu, (void **)&cm))) {
+                if (SUCCEEDED(cm->lpVtbl->QueryInterface(cm, &IID_IShellExtInit,
+                                                         (void **)&init)) && init) {
+                    HKEY hk = NULL;
+                    RegOpenKeyExW(HKEY_CLASSES_ROOT, e->owner, 0, KEY_READ, &hk);
+                    init->lpVtbl->Initialize(init, NULL, pdt, hk);
+                    if (hk) RegCloseKey(hk);
+                    init->lpVtbl->Release(init);
+                }
+                cm->lpVtbl->QueryContextMenu(cm, hm, 0, 1, 0x7FFF, CMF_NORMAL);
+                n = GetMenuItemCount(hm);
+                for (k = 0; k < n; k++) {
+                    WCHAR text[240], verb[96];
+                    read_item(cm, hm, k, text, 240, verb, 96);
+                    if (!text[0] && !verb[0]) continue;
+                    wfmt(line, 800, L"H|%s|%s|%s\r\n", e->clsid, verb, text);
+                    put16h(h, line);
+                }
+                cm->lpVtbl->Release(cm);
             }
-            cm->lpVtbl->QueryContextMenu(cm, hm, 0, 1, 0x7FFF, CMF_NORMAL);
-            n = GetMenuItemCount(hm);
-            for (k = 0; k < n; k++) {
-                WCHAR text[240], verb[96];
-                read_item(cm, hm, k, text, 240, verb, 96);
-                if (!text[0] && !verb[0]) continue;
-                wfmt(line, 800, L"H|%s|%s|%s\r\n", e->clsid, verb, text);
-                put16h(h, line);
-            }
-            cm->lpVtbl->Release(cm);
+            DestroyMenu(hm);
         }
-        DestroyMenu(hm);
+        sl_free(&seen);
     }
 
     ok = TRUE;
@@ -325,6 +342,9 @@ done:
  * their own space (handlers fill them lazily and Explorer routes them through
  * IContextMenu2/3), so asking the top-level IContextMenu about them would
  * attribute the wrong verb. */
+/* Forward declaration for lazy-filled nested submenus. */
+static void init_submenu_one(IContextMenu *cm, HMENU sub, int pos);
+
 static void dump_level(Buf *b, IContextMenu *cm, HMENU hm, UINT depth, UINT *count)
 {
     int n, i;
@@ -366,7 +386,7 @@ static void dump_level(Buf *b, IContextMenu *cm, HMENU hm, UINT depth, UINT *cou
 
         /* GCS_VERBW gives the canonical verb name; that is what lets the UI
          * map a menu row back to the registry key that produced it. */
-        if (depth == 0 && mii.wID) {
+        if (depth == 0 && mii.wID >= 1 && mii.wID <= 0x7FFF) {
             if (cm->lpVtbl->GetCommandString(cm, (UINT_PTR)(mii.wID - 1), GCS_VERBW,
                                              NULL, (LPSTR)verb, 96) != S_OK)
                 verb[0] = 0;
@@ -382,7 +402,11 @@ static void dump_level(Buf *b, IContextMenu *cm, HMENU hm, UINT depth, UINT *cou
         put16(b, line);
         (*count)++;
 
-        if (mii.hSubMenu) dump_level(b, cm, mii.hSubMenu, depth + 1, count);
+        if (mii.hSubMenu) {
+            /* Nested submenus (depth >= 1) can also be populated lazily. */
+            if (depth > 0) init_submenu_one(cm, mii.hSubMenu, i);
+            dump_level(b, cm, mii.hSubMenu, depth + 1, count);
+        }
 
         if (mii.hSubMenu && depth == 0) {
             WCHAR dir[MAX_PATH], sname[300], bare[240];
@@ -393,6 +417,22 @@ static void dump_level(Buf *b, IContextMenu *cm, HMENU hm, UINT depth, UINT *cou
                 sendto_dir(dir, MAX_PATH))
                 dump_folder_items(b, dir, mii.hSubMenu, depth + 1, count);
         }
+    }
+}
+
+static void init_submenu_one(IContextMenu *cm, HMENU sub, int pos)
+{
+    IContextMenu3 *cm3 = NULL;
+    IContextMenu2 *cm2 = NULL;
+
+    if (!cm || !sub) return;
+    if (SUCCEEDED(cm->lpVtbl->QueryInterface(cm, &IID_IContextMenu3, (void **)&cm3)) && cm3) {
+        LRESULT res = 0;
+        cm3->lpVtbl->HandleMenuMsg2(cm3, WM_INITMENUPOPUP, (WPARAM)sub, (LPARAM)pos, &res);
+        cm3->lpVtbl->Release(cm3);
+    } else if (SUCCEEDED(cm->lpVtbl->QueryInterface(cm, &IID_IContextMenu2, (void **)&cm2)) && cm2) {
+        cm2->lpVtbl->HandleMenuMsg(cm2, WM_INITMENUPOPUP, (WPARAM)sub, (LPARAM)pos);
+        cm2->lpVtbl->Release(cm2);
     }
 }
 
@@ -537,13 +577,15 @@ static WCHAR *read_all16(const WCHAR *outfile, DWORD *units)
     return buf;
 }
 
-/* Next line of *pp, or NULL at the end. */
+/* Next non-empty line of *pp, or NULL at the end. */
 static WCHAR *next_line(WCHAR **pp)
 {
-    WCHAR *p = *pp, *eol = p;
+    WCHAR *p = *pp, *eol;
 
+    while (*p == L'\r' || *p == L'\n') p++;
+    if (!*p) { *pp = p; return NULL; }
+    eol = p;
     while (*eol && *eol != L'\r' && *eol != L'\n') eol++;
-    if (eol == p) { *pp = *eol ? eol + 1 : eol; return NULL; }
     if (*eol) { *eol = 0; *pp = eol + 1; if (**pp == L'\n') (*pp)++; }
     else *pp = eol;
     return p;
@@ -692,5 +734,62 @@ BOOL menu_load(const WCHAR *outfile, MenuRow **rows, UINT *count,
     *count = n;
     if (items) { *items = harr; *item_count = hn; }
     else xfree(harr);
+    return TRUE;
+}
+
+/* 同名子项还需比较祖先，重复项逐个消耗。只比较实际菜单，不比较折叠和灰显状态。 */
+static BOOL same_menu_path(const MenuRow *a, int i, const MenuRow *b, int j)
+{
+    for (;;) {
+        int p = a[i].parent, q = b[j].parent;
+        if (!wequal_i(a[i].text, b[j].text) || !wequal_i(a[i].verb, b[j].verb)) return FALSE;
+        if (p < 0 || q < 0) return p == q;
+        if (p >= i || q >= j) return FALSE;
+        i = p;
+        j = q;
+    }
+}
+
+static void diff_line(WCHAR *out, size_t cap, const WCHAR *sign, const MenuRow *rows, UINT i)
+{
+    int parent = rows[i].parent;
+    wcat(out, cap, sign);
+    if (parent >= 0 && (UINT)parent < i) {
+        wcat(out, cap, rows[parent].text);
+        wcat(out, cap, L" > ");
+    }
+    wcat(out, cap, rows[i].text[0] ? rows[i].text : rows[i].verb);
+    wcat(out, cap, L"\r\n");
+}
+
+BOOL menu_diff(const MenuRow *before, UINT n, const MenuRow *after, UINT m,
+               WCHAR *out, size_t cap, BOOL en)
+{
+    UINT removed = 0, added = 0, old_count = 0, new_count = 0;
+    BYTE *used;
+    WCHAR summary[200];
+    if (!out || !cap) return FALSE;
+    out[0] = 0;
+    if (!before || !after || !n || !m || !(used = xzalloc(m))) return FALSE;
+    for (UINT i = 0; i < n; ++i) {
+        UINT j;
+        if (before[i].flags & (MR_SEP | MR_KEPT)) continue;
+        ++old_count;
+        for (j = 0; j < m; ++j) {
+            if (used[j] || (after[j].flags & (MR_SEP | MR_KEPT))) continue;
+            if (same_menu_path(before, (int)i, after, (int)j)) { used[j] = 1; break; }
+        }
+        if (j == m && ++removed <= 40) diff_line(out, cap, L"- ", before, i);
+    }
+    for (UINT j = 0; j < m; ++j) {
+        if (after[j].flags & (MR_SEP | MR_KEPT)) continue;
+        ++new_count;
+        if (!used[j] && ++added <= 40) diff_line(out, cap, L"+ ", after, j);
+    }
+    xfree(used);
+    if (!old_count || !new_count) { out[0] = 0; return FALSE; }
+    wfmt(summary, 200, en ? L"Menu comparison: %u removed, %u added (up to 40 each)."
+                         : L"菜单复核：减少 %u 项，新增 %u 项（各列出前 40 项）。", removed, added);
+    wcat(out, cap, summary);
     return TRUE;
 }

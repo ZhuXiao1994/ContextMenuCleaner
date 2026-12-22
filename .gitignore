@@ -15,3 +15,6 @@ bin/
 *.log
 dump.txt
 /tmp/
+
+# Local assistant session notes
+/.workbuddy/memory/

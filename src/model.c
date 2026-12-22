@@ -1,5 +1,6 @@
 #include "model.h"
 #include "reg.h"
+#include "lang.h"
 
 void el_init(EntryList *l) { l->v = NULL; l->n = 0; l->cap = 0; }
 
@@ -66,16 +67,18 @@ static int entry_cmp(const Entry *a, const Entry *b)
 
 void el_sort(EntryList *l)
 {
-    UINT i, j;
-    /* insertion sort on pointers: lists are small and this avoids qsort */
-    for (i = 1; i < l->n; i++) {
-        Entry *key = l->v[i];
-        j = i;
-        while (j > 0 && entry_cmp(l->v[j - 1], key) > 0) {
-            l->v[j] = l->v[j - 1];
-            j--;
+    /* Shell sort on pointers: O(N log^2 N), fast even for SCOPE_SEARCH. */
+    UINT gap, i, j;
+    for (gap = l->n / 2; gap > 0; gap /= 2) {
+        for (i = gap; i < l->n; i++) {
+            Entry *key = l->v[i];
+            j = i;
+            while (j >= gap && entry_cmp(l->v[j - gap], key) > 0) {
+                l->v[j] = l->v[j - gap];
+                j -= gap;
+            }
+            l->v[j] = key;
         }
-        l->v[j] = key;
     }
 }
 
@@ -86,6 +89,20 @@ void entry_keypath(const Entry *e, WCHAR *out, size_t cap)
         wcpy(out, cap, L"Explorer\\FileExts\\");
         wcat(out, cap, e->owner);
         wcat(out, cap, L"\\OpenWithList");
+        return;
+    }
+    if (e->kind == KIND_MSIX) {
+        wcpy(out, cap, e->clsid[0] ? e->clsid : e->name);
+        return;
+    }
+    if (e->kind == KIND_SENDTO) {
+        wcpy(out, cap, e->target[0] ? e->target : e->name);
+        return;
+    }
+    if (e->kind == KIND_SHELLNEW) {
+        wcpy(out, cap, e->owner);
+        wcat(out, cap, L"\\");
+        wcat(out, cap, e->name);
         return;
     }
     wcpy(out, cap, e->owner);
@@ -105,34 +122,48 @@ void entry_fullpath(const Entry *e, WCHAR *out, size_t cap)
         wfmt(out, cap, L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\%s", rel);
         return;
     }
+    if (e->kind == KIND_MSIX) {
+        wfmt(out, cap, L"MSIX\\%s\\%s", e->owner, e->name);
+        return;
+    }
+    if (e->kind == KIND_SENDTO) {
+        wcpy(out, cap, e->target[0] ? e->target : e->name);
+        return;
+    }
     wfmt(out, cap, L"%s\\%s", hive_path(e->hive), rel);
 }
 
 const WCHAR *kind_name(UINT kind)
 {
     switch (kind) {
-    case KIND_VERB:      return L"动词";
-    case KIND_SHELLEX:   return L"COM处理器";
-    case KIND_PROPSHEET: return L"属性页";
-    case KIND_OPENWITH:  return L"打开方式";
+    case KIND_VERB:      return tr(ID_KIND_VERB);
+    case KIND_SHELLEX:   return tr(ID_KIND_SHELLEX);
+    case KIND_PROPSHEET: return tr(ID_KIND_PROPSHEET);
+    case KIND_OPENWITH:  return tr(ID_KIND_OPENWITH);
+    case KIND_MSIX:      return tr(ID_KIND_MSIX);
+    case KIND_SHELLNEW:  return tr(ID_KIND_SHELLNEW);
+    case KIND_SENDTO:    return tr(ID_KIND_SENDTO);
     default:             return L"?";
     }
 }
 
 BOOL entry_is_active(const Entry *e)
 {
-    return !(e->state & (SB_LEGACYDISABLE | SB_PROGRAMMATIC | SB_BLOCKED));
+    return !(e->state & (SB_LEGACYDISABLE | SB_PROGRAMMATIC | SB_BLOCKED | SB_GONE));
 }
 
 void state_text(const Entry *e, WCHAR *out, size_t cap)
 {
     out[0] = 0;
-    if (e->state & SB_LEGACYDISABLE) wcat(out, cap, L"已禁用 ");
-    if (e->state & SB_BLOCKED)       wcat(out, cap, L"已屏蔽 ");
-    if (e->state & SB_PROGRAMMATIC)  wcat(out, cap, L"仅程序 ");
-    if (e->state & SB_EXTENDED)      wcat(out, cap, L"仅Shift ");
-    if (e->state & SB_SUBCOMMAND)    wcat(out, cap, L"子菜单 ");
-    if (e->state & SB_BUILTIN)       wcat(out, cap, L"系统内置 ");
-    if (e->state & SB_UNRESOLVED)    wcat(out, cap, L"未注册 ");
-    if (!out[0])                     wcpy(out, cap, L"启用");
+    /* A dead reference outranks the rest: the row cannot do anything at all. */
+    if (e->state & SB_STALE_FILE)    wcat(out, cap, tr(ID_STATE_STALE));
+    if (e->state & SB_DANGLING)      wcat(out, cap, tr(ID_STATE_DANGLING));
+    if (e->state & SB_LEGACYDISABLE) wcat(out, cap, tr(ID_STATE_DISABLED));
+    if (e->state & SB_BLOCKED)       wcat(out, cap, tr(ID_STATE_BLOCKED));
+    if (e->state & SB_PROGRAMMATIC)  wcat(out, cap, tr(ID_STATE_PROGRAMMATIC));
+    if (e->state & SB_EXTENDED)      wcat(out, cap, tr(ID_STATE_EXTENDED));
+    if (e->state & SB_SUBCOMMAND)    wcat(out, cap, tr(ID_STATE_SUBCOMMAND));
+    if (e->state & SB_BUILTIN)       wcat(out, cap, tr(ID_STATE_BUILTIN));
+    if (e->state & SB_UNRESOLVED)    wcat(out, cap, tr(ID_STATE_UNRESOLVED));
+    if (!out[0])                     wcpy(out, cap, tr(ID_STATE_ACTIVE));
 }

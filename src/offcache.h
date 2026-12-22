@@ -11,7 +11,8 @@
  * off are remembered: an item another tool disabled is none of our business.
  *
  * The records live in %LOCALAPPDATA%\RightKeyManager\off.txt - a file, never
- * the registry: this program writes nothing but HKCU\Software\Classes.
+ * the registry: this program writes nothing but HKCU, and only under
+ * Software\Classes and Explorer\FileExts (see docs/DESIGN.md §2.1).
  */
 #ifndef RKM_OFFCACHE_H
 #define RKM_OFFCACHE_H
@@ -38,6 +39,9 @@ BOOL off_matches(const OffRow *r, const Entry *e);
 
 /* Remember where a menu row of `e` sat. Caller frees nothing. */
 BOOL off_remember(const Entry *e, const WCHAR *text, const WCHAR *after);
+
+/* Remove remembered rows for `e` once the user has switched it back on. */
+BOOL off_forget(const Entry *e);
 
 /* Where the records are kept (the self-test and the GUI probe park and restore
  * this file so they never touch the user's own list). */

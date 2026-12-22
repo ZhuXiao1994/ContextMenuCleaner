@@ -75,6 +75,10 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\<.ext>\UserChoi
 HKCR\<.ext>\OpenWithProgids
 ```
 
+这里的条目**不是菜单动作**：没有 command、没有 CLSID，只是「这个扩展名用过哪些程序」的历史记录。所以对它来说「禁用（LegacyDisable）/ 屏蔽（Blocked）/ 删除」全都不适用——这三样改的是菜单动作。真正能让它消失的只有两件事：把历史记录里的值删掉，或者换掉系统默认程序（`UserChoice`，带哈希与 Deny ACE，**本程序永不触碰**，只能提示用户去「设置 → 默认应用」）。
+
+程序把它们作为 `KIND_OPENWITH` 行列出，并在扫描时顺手判断**这一条是不是死的**：注册表里 `HKCR\Applications\<exe>\shell\open\command` 指向的可执行文件还在不在。判不出来就不判定（`DelegateExecute`、相对路径、没有 Applications 注册都算判不出来），宁可少标也不误标。
+
 ### 1.4 Win11 新式菜单（重点坑）
 
 Windows 11 默认右键菜单是「精简版」，把老菜单藏进了 **「显示更多选项」**。新式菜单项由 MSIX/UWP 的 `IExplorerCommand` 提供，**基本不在注册表里**，无法用本程序枚举或删除。
@@ -94,7 +98,7 @@ HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer3
 
 | # | 问题 | 对策 |
 | --- | --- | --- |
-| 1 | **写 HKLM 要管理员** | 只读 HKLM，所有修改写 `HKCU\Software\Classes`（用户级影子键）。已验证：HKCU 的同名键在 HKCR 合并视图中可见并生效 |
+| 1 | **写 HKLM 要管理员** | 只读 HKLM，所有修改写 `HKCU`（用户级影子键，范围见 §2.1）。已验证：HKCU 的同名键在 HKCR 合并视图中可见并生效 |
 | 2 | **直接删除会破坏软件** | 默认动作是「禁用」（写 `LegacyDisable`），删除是高级操作且强制先备份 |
 | 3 | **COM 处理器没有 LegacyDisable** | 用官方的用户级屏蔽列表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked`，值名=CLSID |
 | 4 | **HKCR 是合并视图，不知道项真正住哪** | 逐键探测三个位置：`HKCU\Software\Classes`、`HKLM\SOFTWARE\Classes`(64)、`Wow6432Node`(32)，HKCU 优先 |
@@ -114,8 +118,20 @@ HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer3
   ├─ 启用静态动词   -> 删除 HKCU 影子键里的 LegacyDisable
   ├─ 屏蔽 COM 处理器 -> HKCU\...\Shell Extensions\Blocked\{CLSID}
   ├─ 删除           -> 只允许删 HKCU 自己的键；删前导出 .reg
+  ├─ 清理「打开方式」-> HKCU\...\Explorer\FileExts\<ext>\OpenWithList 里删值 + 重建 MRUList
   └─ 所有改动       -> 先写日志，可撤销
 ```
+
+写入范围是一个**白名单**，以下四处都在 HKCU 下：
+
+| 路径 | 用途 |
+| --- | --- |
+| `HKCU\Software\Classes\...` | 现有全部动作（影子键、屏蔽列表、添加菜单项、应用注册项）、清理注册表残留（只改已有键，不新增路径） |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\<ext>\OpenWithList` | 「打开方式」历史记录（`act_clean_openwith`） |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\<ext>\OpenWithProgids` | 仅 A07 已确认失效的同名空 REG_NONE 候选值及其撤销，禁止删除键 |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked` | COM 处理器屏蔽列表 |
+
+`FileExts` 不在 `Software\Classes` 下面，所以 `reg_open()` / `reg_set_str()` 那两个只认 `Software\Classes` 前缀的函数用不了——为此新增了一组**绝对路径** API（`reg_open_abs` / `reg_set_str_abs` / `reg_del_value_abs` / `reg_del_key_abs`），它们仍然硬性拒绝 `HKEY_CURRENT_USER` 之外的根键。`UserChoice` 子键**永不写入**（它带哈希校验和 Deny SetValue ACE，普通进程改不了，也不该改），程序只检测并在结果里提示用户去「设置 → 默认应用」。
 
 **永不自动提权，永不动 HKLM。** 这样程序永远不需要 UAC，也不会把系统搞坏。
 
@@ -167,7 +183,15 @@ HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer3
 
 实现上不是两套界面，而是同一套控件的**可见性 + 布局**切换（`apply_mode`）：`ShowWindow` 决定哪些按钮在，`layout_children` 按可见按钮顺序排布（简单模式下 `treeW = 0`，列表占满宽度）。视图强制用 `g_view_menu` 兜底：简单模式选目标一定进模拟菜单，复杂模式保留用户当前视图。
 
-模式选择写在 `%LOCALAPPDATA%\RightKeyManager\ui.txt` 而不是注册表——本程序的注册表写入只允许 `HKCU\Software\Classes`（见 §2.1），一个界面偏好不该破这个例。
+模式选择写在 `%LOCALAPPDATA%\RightKeyManager\ui.txt` 而不是注册表——本程序的注册表写入被限定在 HKCU 的三个路径里（见 §2.1），一个界面偏好不该破这个例。
+
+### 3.1 菜单栏与界面语言
+
+窗口顶部有一条**菜单栏**：**「备注」**（关于本程序）和 **「设置」**（界面语言）。「设置」打开一个小的模态对话框，用两个单选按钮选**中文**或**English**，点确定后**立即生效**（`refresh_language` 重设按钮、列头、树、菜单栏、状态栏、详情面板，并重载当前作用域），选择记在 `%LOCALAPPDATA%\RightKeyManager\lang.txt`，下次启动沿用。
+
+「备注」的说明弹窗（禁用 vs 屏蔽）只在菜单栏里，**不再占用工具栏按钮**——工具栏留给真正会改变系统的动作。设置对话框的位置也要显式算：`WS_POPUP` 窗口即使给了 owner，`CW_USEDEFAULT` 也会把它丢到屏幕左上角，所以 `do_settings` 先取主窗口的 `GetWindowRect`，再把对话框居中放上去。
+
+语言实现是**一张字符串表**（`lang.{h,c}`）：所有用户可见字符串按 id 存成 `{中文, English}` 两列，`tr(id)` 按当前语言取一列。`ui.c`、`model.c`（`kind_name`/`state_text`）、`osver.c`（`os_label`）、`act.c`（错误/撤销消息）、`scan.c`（`scope_label`）都通过 `tr()` 取串，所以切语言是全局的。带格式符的字符串（`%s`/`%u`/`%d`）两列必须保持同样的格式符，因为 `wfmt` 直接拿它当格式串。默认中文，`lang.txt` 不存在时就是中文——这也让无界面自检和 UI 探测（它们断言中文文案）在默认状态下保持可复现。
 
 设计要点：
 
@@ -284,11 +308,60 @@ do_action()
 
 **为什么不把禁用逻辑也分代？** 因为没有任何一代需要不同的写入方式：`LegacyDisable` 影子键在 Win10 和 Win11 上语义一致，`Shell Extensions\Blocked` 也是。分代只影响「用户需要知道什么」和「哪些按钮有意义」，把差异塞进写入路径只会增加出错面。
 
+### 3.4 清理卸载残留的「打开方式」记录
+
+卸载程序经常只做一半：它把自己从 `Applications\<exe>` 里删了（或者根本没注册过），却把名字留在 `FileExts\<ext>\OpenWithList` 的历史里，甚至把扩展名的默认值指向一个从不存在的 ProgID。结果就是双击文件弹出的「打开方式」里，躺着一个早就卸载掉的程序——而且可能出现两次（一次来自历史记录，一次来自 `UserChoice`）。
+
+这类行的麻烦在于**它不是菜单动作**：`禁用`（写 `LegacyDisable`）、`屏蔽`（写 Blocked 列表）、`删除`（删键）全是针对菜单项的，套在它身上无意义，按钮只能灰着。所以单独做一条动作链：
+
+1. **判定**（`scan_openwith_state`）：读 `Applications\<exe>\shell\open\command` 取出可执行文件路径，`expand_env` 后要求是绝对路径，再看文件在不在。`DelegateExecute`（没有路径）、相对路径、没有 `Applications` 注册这三种情况一律**不判定**——宁可漏标，不能误标一个能用的程序。
+   - **命令行的解析**（`command_exe`）比看上去难：加引号的 `"C://Program Files//App//app.exe" "%1"` 直接取引号内即可，但大量安装器写成**不加引号**的 `C://Program Files\Sublime Text\sublime_text.exe "%1"`。按第一个空格切分只会得到 `C://Program`（一个不存在的目录），于是一个好端端的程序被判成「已失效」——这正是本功能第一个真实误报。所以未加引号时按 token **逐段增长**候选路径，第一个真正存在的文件胜出（那也正是 shell 会执行的那个）；若一个都不存在，退回「以 `.exe` 结尾的最长候选」，这样真正死掉的注册仍能被判定；两者都不成立就**放弃判定**，绝不用一个截断的路径下结论。
+   - **`MRUList` 不是程序**：它只是 `OpenWithList` 里那个 `fcedb` 排序串。把它的数据当名字列出来会多出一条幽灵行（用户截图里那条 `feedb` 就是），所以按值名跳过。
+2. **标记**：判定为死的行打 `SB_STALE_FILE`，状态列显示「已失效」，详情面板写明「应用注册项：存在 / 程序文件：不存在」加实际路径，并解释为什么「禁用 / 屏蔽 / 删除」三个按钮是灰的、该点「清理打开方式」。
+3. **动作**（`act_clean_openwith`）：先导出 `.reg` 备份（同时导出 `Applications\<exe>`），再删 `OpenWithList` 里指向该 exe 的值名（最多 8 个）、按剩余字母重建 `MRUList`，若注册项还在而文件已消失则整键删掉 `Applications\<exe>`；最后探测 `UserChoice\ProgId` 是否指向它——是则**只提示**用户去「设置 → 默认应用」，绝不改 `UserChoice`。
+4. **一条日志，一次撤销**：清理写**一条** `CLEANOW|<ext>|<letter>|<exe>|<old MRUList>|<app exe>|<app command>` 记录，`DELOW` 只用于第 2 个及以后的值名。曾经写成「一个值一条记录」，结果用户按一次撤销只还原一半——「撤销上一步」必须是一次一步。
+
+**界面规则**：「清理打开方式」按钮在**两种模式**下都露出（`FileExts\...\OpenWithList` 的行在简单模式的注册表视图里同样看得见，把它藏起来等于让用户无从下手——这正是最初的反馈：`.md` 的「打开方式」里堆着几个用不上的程序，按钮却是灰的、又找不到）。可点条件是 **`KIND_OPENWITH` 且未 `SB_GONE`**：清理历史记录本身对任何一行都安全（删掉的只是「这个程序曾经打开过这种文件」，程序不受影响，下次用它打开会自动回来），真正有破坏性的「删 `Applications\<exe>` 注册项」仍然在 `act_clean_openwith` 内部按 `SB_STALE_FILE` 收口——**界面放开，破坏性动作不放开**。清理后行打 `SB_GONE` 而不是直接从 `g_entries` 删掉（下标映射还指着它），显示层与状态栏统计都跳过它。动作不重载菜单（不变量 6），撤销走 `refresh_entries` 重扫注册表。
+
+### 3.5 清理注册表残留
+
+「双击某种文件每次都弹出『选择一个应用』」有两类完全不同的原因，混为一谈会做出一个危险的功能，所以先分清：
+
+| 现象 | 真实成因 | 该怎么做 |
+| --- | --- | --- |
+| `.md` 没有 `UserChoice`，但 `HKCU\Classes\.md → md_auto_file → sublime_text.exe` 是通的 | **缺默认程序**。大量源码/文本类型本来就没有系统默认程序，这是**正常状态** | 去「设置 → 默认应用」指定。**不能**当残留删 |
+| `.epub` 默认值是 `application/epub`，而这个 ProgID 全机不存在 | **悬空引用**。安装器只写了值、没注册类 | 删掉那个默认值，或重装对应程序 |
+| `Applications\SomeApp.exe` 注册还在、程序已卸载 | **失效注册** | 整键删除 |
+
+只有后两类是残留。判定「健康但没默认程序」的文件当成残留，等于给用户一个一键打断自己工作关联的大红按钮——所以 `orphan.c` 的检测**只认能证明是坏的东西**，且判定偏保守：
+
+- **悬空引用**（`ORPH_DANGLING`）：`.<ext>` 的默认值非空、该 ProgID 在 HKCU / HKLM64 / HKLM32 **三个视图都找不到**。只删默认值本身，键里其他值保持原样。
+  - 这里踩过一个坑：最初按"含 `/` 就是 Content Type"跳过，结果 `.epub → application/epub` 被漏掉——而 ProgID **允许**含 `/`，那正是坏安装器留下的悬空引用。现在改为查 `HKCR\MIME\Database\Content Type\<值>` 是否真有登记，只有真正登记为媒体类型的才当元数据。
+- **空壳类键**（`ORPH_EMPTYPROGID`）：无值，且子键里没有 `shell`/`shellex`/`DefaultIcon`/`command`/`PersistentHandler`/`CurVer` 等任何一个有用键。
+  - **空的扩展名键（`.json`、`.py` 这类）永不报告**。它们在真实机器上大量存在，是"系统认识这个扩展名但还没设关联"的正常状态；删掉没有任何收益，却可能破坏程序即将写入的注册。第一版把它们当空壳报了 6 条，是明确的误报。
+  - 同样**永不报告** shell 自己的类根：`Installer`、`MIME`、`Local Settings`、`VirtualStore`、`AppUserModelId`、`SystemFileAssociations`、`CLSID`、`Applications` 等。第一版把它们当空壳报了 7 条，其中 `Local Settings` 一个就有 172 KB，误点一下后果严重。
+- **失效程序**（`ORPH_DEADAPP`）：复用 `scan_openwith_state` 那套「命令 → 可执行文件 → 文件是否存在」的判定（含不加引号路径的逐 token 增长）。判不出可执行文件的整项跳过。
+
+**为什么是独立窗口而不是主界面的一栏。** 主列表是虚拟 ListView，模型在 `g_entries` 与 `g_rows` 之间切换，`g_vis` 保存可见行下标，所有动作和详情路径都假设这层映射（不变量 7/8）。残留是另一份列表、另一套动作，塞进同一个控件会把那层映射改成两套语义。独立窗口 `RkmOrphan` 有自己的 `OrphanList` 和自己的 ListView，互不干扰。
+
+**一次动作 = 一条日志，撤销一次还原全部。** 一次清理可以勾选几十项，如果每项写一条日志，「撤销上一步」就只还原最后一项。所以：全部选中项先导出到**同一个** `.reg`（`act_reg_begin` / `act_reg_key`），再逐项删除，最后写**一条** `ORPH|<backup .reg>|<完整键路径>|...`。`act_undo` 解析它时按路径逐个从备份里重建。
+
+清理/撤销这条链路上实测踩到并修掉的四个 bug（都靠 selftest + 一个临时 probe 子命令逼出来的）：
+
+1. **备份相对路径算错**：`full + 19` 想跳过 `HKEY_CURRENT_USER\`（18 个字符），多跳一位得到 `oftware\Classes\...`，备份永远是空的。现在用显式的 `wfmt(rel, …, L"Software\\Classes\\%s", key)`，不靠手数偏移。
+2. **写入用了绝对路径**：`write_value_from_reg` 收到的是 `HKEY_CURRENT_USER\Software\...`，直接喂给 `RegCreateKeyExW(HKEY_CURRENT_USER, …)` 会创建 `HKCU\HKEY_CURRENT_USER\Software\...` 这条错误路径。必须先剥掉 hive 前缀。
+3. **备份文件名同秒冲突**：`now_compact` 只到秒，同一秒内第二次清理会**覆盖**第一份备份，撤销记录于是指向一份不再描述原状的文件。改为 `orphan_backup_path()` 探测重名并加 `-N` 后缀。
+4. **多级键只还原了根**：备份按层列出 `[.exe]`、`[.exe\shell]`、`[.exe\shell\open\command]`，而解析时把所有值都写到了 `want_full`，深层键就丢了。改为记住当前段头 `cur_sec`，值写到它自己的段；同时**遇到段头就显式建键**，否则没有值的空壳键永远建不回来。
+
+**写到哪里。** 仍然只在 §2.1 的白名单内：只写 `HKCU\Software\Classes\` 下**已经存在**的键，不新增路径；`FileExts` 只读；`UserChoice` 与 HKLM 只读。清理前对每一项再做一次 `orph_still_valid` 复核——扫描结果可能在窗口开着的那几分钟里过时。
+
+**`--orphan`** 是同一套检测的只读导出（`--orphan out.txt`），让「哪些是残留」可以被脚本断言，而不必靠人眼看窗口。
+
 ---
 
 ## 4. 体积策略
 
-目标是 **30KB 以内**（实测 2.5KB 的 MessageBox 程序已验证工具链可行）；加了文件选择框、分代处理、真实菜单读取、模式切换、异步加载卡片、灰色行和关掉项的记忆之后实测 **90KB**，仍比任何一个 Electron/Qt 同类工具小两个数量级。
+当前 Windows x64 发布版实测 570,368 字节（557 KiB）。主程序保持单文件分发。图标源文件由 tools/make-icon.ps1 转换为 16、20、24、32、40、48、64、96、128、256 像素的透明 ICO，windres 通过 src/rkm.rc 将其嵌入资源 101。主窗口和旧版窗口共用这一资源。
 
 | 手段 | 效果 |
 | --- | --- |
@@ -322,6 +395,36 @@ do_action()
 | M7.3 | **异步读取 + 加载卡片**：菜单读取改由 100 ms 定时器驱动子进程，窗口不再冻结；列表区域显示带进度条和已用秒数的加载卡片，读取期间换目标/切模式不会留下半截状态 |
 | M7.4 | **动作不重载**：禁用/启用/屏蔽就地改状态，列表不重新读取——被关掉的行留在原地变灰并标注「已禁用/已屏蔽」，随时可点回来；撤销只重扫注册表；修掉换目标时树的一次瞬时选中把视图切到注册表明细的 bug |
 | M7.5 | **关掉的东西重新加载后还在**：`offcache` 把每个关掉的项（文字 + 原位置锚点）记到 `off.txt`，每次加载后按原位置补回灰色行，重开程序也能恢复；只有本程序关掉的项会被记下 |
-| M8 | 打磨：排序、颜色、快捷键、图标、错误提示 |
+| M7.6 | **菜单栏 + 界面语言**：窗口顶部加「备注 / 设置」菜单栏；「设置」对话框可切换中文 / English，`lang.{h,c}` 字符串表 + `tr()` 全局取串，选择记在 `lang.txt`，切换立即生效 |
+| M7.7 | **工具栏收敛 + 对话框居中**：去掉工具栏里的「备注」按钮（说明弹窗改由菜单栏的「备注」打开）；设置对话框按主窗口居中，修掉弹出在屏幕左上角的毛病 |
+| M7.8 | **添加菜单项**：`act_add_verb` 在 HKCU 写一条静态动词（`<owner>\shell\<verb>\command`），`ui.c` 提供「添加项…」按钮 + 模态对话框（菜单文字 / 程序+浏览 / 参数 / 适用范围：所有文件、文件夹、指定扩展名、当前选中目标）；journal 记 `ADDVERB`，撤销可整条移除；只写 HKCU、可逆，符合安全模型 |
+| M7.9 | **清理失效的「打开方式」记录**：扫描时判断 `Applications\<exe>` 是否指向一个已不存在的文件（判不出来就不判定），给行打 `SB_STALE_FILE`；新增 `act_clean_openwith`（导出备份 → 删 `OpenWithList` 值 + 重建 `MRUList` → 删死掉的 `Applications\<exe>`），写一条 `CLEANOW` 日志、一次撤销全部还原；`UserChoice` 永不触碰，只提示去「默认应用」 |
+| M7.10 | **「清理打开方式」对任何历史记录可用**：按钮改名 `清理打开方式`、两种模式都露出、可点条件放宽为「`KIND_OPENWITH` 且未清理」——只删使用历史本来就安全；「连 `Applications\<exe>` 一起删」仍只在判定为失效时发生。修掉用户反馈的死路：`.md` 的「打开方式」里堆着用不上的程序，既不能禁用/删除、按钮又是灰的 |
+| M7.11 | **清理注册表残留**：新增 `orphan.{h,c}`，检测三类卸载残留（悬空 ProgID 引用 / 空壳扩展名与类键 / 程序文件已不存在的 `Applications\<exe>`），只扫 `HKCU\Software\Classes`；菜单栏「工具 → 清理注册表残留…」开一个独立窗口（`RkmOrphan`）勾选后清理，先导出一份 `.reg`、写**一条** `ORPH` 日志、一次撤销整批还原；`--orphan` 命令行只读报告以便脚本化验证；`SB_DANGLING` 让主界面也能把「默认类缺失」的扩展名标橙并解释 |
+| M7.12 | **全面修复 + Win11 完整治理 + 可选 HKLM 残留清理**：修复 `.reg` UTF-16LE BOM、COM 屏蔽撤销、`RkmOrphan` 虚拟列表复选框、`reg_del_key` 空路径防御、工具栏自动换行与按钮测宽、`UserChoice\ProgId` 扫描、树节点重复加载、内嵌 Manifest（ComCtl32 v6 + DPI 感知）；新增 `msix.{h,c}` 枚举并屏蔽 Win11 MSIX 新式右键菜单项、新增「新建」(ShellNew) 与「发送到」(SendTo) 管理；扩展 `orphan.c` 检测失效静态动词、失效 COM 扩展/DLL、失效 ProgID、空菜单容器键，取消 24 项批次上限，支持勾选扫描 HKLM 并在用户确认后通过独立 UAC 提权工作进程（`--clean-hklm` / `--restore-hklm` / `--toggle-shellnew`）执行带备份与可撤销的清理 |
+| M7.13 | [文件关联诊断](ASSOCIATIONS.md) 将历史、默认应用和 ProgID 分开追踪。诊断只读取注册信息，用户主动刷新文件时沿用异步菜单探测。 |
+| M7.14 | 按软件反查复用关联诊断线程。用户主动对比时由主线程保留菜单副本，异步读回后按父路径、显示名和 verb 逐个配对，忽略缓存补行与分隔符。目标变更或探测失败时丢弃对比。 |
+| M7.15 | 按软件批量清理当前用户 OpenWithList。后台扫描产生预览，确认后复查值和顺序，先写一份 .reg 和一条 HISTORY 日志。失败尝试回滚，撤销遇到新历史时拒绝覆盖。 |
+| M7.16 | 全局空动词与引用保护。残留窗口隐藏受保护行的复选框。批量清理前及备份后重新建立文件关联索引，整类删除限于单一打开命令的简单结构。空动词只导出空节，非递归删除，撤销重建键时保留新值。 |
+| M7.17 | 按软件反查菜单与关联。后台逐视图、逐类扫描静态命令及 COM，分开展示文件名匹配和 DLL、MSIX 名称候选。复用当前用户残留扫描的只读标记。 |
+| M7.18 | 软件管理窗口 303。后台生成报告、可复核 HKCU 残留和历史计划，主线程接收独立快照。历史子集重建 HISTORY，残留复用 ORPH。每次只提交一个批次，提交后关闭过期快照。 |
+| M7.19 | 按软件管理的菜单开关窗口 304。按命令来源和 CLSID 去重，MSIX 按 Application.Executable 过滤清单。确认后复查来源和状态，调用原有 HKCU 开关动作并就地更新主窗口。 |
+| M7.20 | 软件来源浏览窗口 305 与 --apps 导出。按文件名分组并保留各视图的注册来源，MSIX 读取所属应用的 Executable，未知组件只读。搜索和筛选使用内存快照，选中后重新发起后台管理查询。 |
+| M7.21 | 工具 2011 复用来源窗口 305，后台按注册视图、种类和键路径匹配，MSIX 按 CLSID 匹配。比较 LegacyDisable（含用户影子键）、Blocked 和目标，开关变化优先。只报告本次读到的项，不推断删除或写入者。基线以版本标识、行数及排序的 UTF-16 字符串保存，限制 32 MiB，同目录临时文件刷新后替换。读取失败展示全部并提示。进入管理时重新查询，基线不提供操作参数。 |
+| M7.22 | 右键菜单体检（2012、--health）。复用异步来源窗口、ProgID 三视图解析和残留扫描。按扩展名合并 FileExts 中 UserChoice、UserChoiceLatest、OpenWithProgids 和 OpenWithList 的异常。未确认的 AppX 关联跳过。同视图同 owner 中不同动词的标题和完整命令匹配时仅提示疑似重复。结果不携带清理动作，双击扩展名重新只读诊断。 |
+| M7.23 | 体检修复向导 306。AppCatalog 持有本次 OrphanList，按索引关联，合并残留禁止直接操作。仅 HKCU 未锁定单条 ORPH_EMPTYVERB 可通过确认、orph_still_valid、orph_clean 备份移除并沿用 ORPH 单次撤销。默认程序交给系统设置，失效 EXE 转入按软件管理，复查重新发起异步体检。 |
+| M7.24 | 主窗口快速导航。nav.c 使用原生按钮和 GDI 图形，1200–1204 对应体检、菜单、软件、打开方式和备份。窄窗口收起说明，文字与列宽按启动 DPI 布局。ui.c 复用原有命令、异步诊断和备份流程，支持按扩展名直接查询。 |
+| M7.25 | HISTORY 仅申请查询和设置值权限。写前预检全批，写后读回 MRUList 和目标值，失败时只对已发生写入的项逆序回滚。只读验证已还原状态，无法确认时保留日志与备份。撤销旧批次跳过已一致的项。 |
+| M7.26 | 体检关联诊断窗口 307。后台任务结束时先恢复主窗口状态，再弹出结果或启动后续查询，重复导航点击不会残留忙碌提示。报告使用本次任务的文本副本，关闭后仍保留主窗口详情。 |
+| M7.27 | A07 在完整引用扫描中要求同名自动类仅有两个引用，排除机器同名类。提交前复核唯一打开命令、缺失路径及值格式。独立 .reg、PAIR 日志、读回和回滚。复查后沿用 ORPH 处理无引用类。 |
+| M7.28 | [清理工作区](WORKSPACE.md) 成为默认窗口。workspace.c 管理原生控件和后台扫描线程，cleanup.c 管理目标、筛选、预览与复核。主日志一条 BATCH 对应一份独立子日志，按后进先出恢复，遇冲突保留进度。旧诊断放入 --advanced，删除重复的顶部导航和弹出菜单。 |
+| M7.29 | 失效关联在批次创建前以 KEY_QUERY_VALUE 和 KEY_SET_VALUE 检查两个键，提交时再次校验。权限不足时显示路径和错误码，预检失败不生成撤销记录。 |
+| M7.30 | 主工作区读取进程 TokenIntegrityLevel。低于中等完整性时允许扫描和预览，禁止确认和恢复。-Publish 复制到当前用户程序目录并校验文件散列，不修改安全标签。 |
+| M7.31 | 工作区按 AssocQueryStringW 返回的 ProgID、可执行路径区分当前默认、待核对和旧引用。单候选仅接受唯一引用且目标已确认缺失的同名自动类，单独备份为空 REG_NONE 值。CANDIDATE 日志仅恢复该值，遇冲突停止。 |
+| M7.32 | 按软件清理支持直接预览 REMOVE_KEY 和 REMOVE_PAIR，不自动选择历史、菜单或只读行。反查匹配的默认引用全部有缺失证据时，未解析的引用折叠显示。此标记仅用于展示，不授予写入权限。 |
+| M7.33 | 每个页面独占 CleanModel 和视图状态，文件夹背景单独保存。切页恢复列表，不启动重复扫描。草稿不同或其他页提交过操作时禁止提交旧结果。 |
+| M7.34 | 设置页移除高级工具入口，显示当前用户的 Win11 菜单配置。切换写入后回读，恢复新菜单时只移除空字符串标记及空键。未识别的标记保持原样。重启资源管理器需单独确认。 |
+| M7.35 | 嵌入多尺寸应用图标，验证资源管理器图标和主窗口小图标。发布包仅包含 RightKeyManager.exe。 |
+| M8 | 后续打磨：排序、颜色、快捷键、错误提示 |
 
 `--dump` 是刻意设计的：GUI 程序不方便自动化测试，命令行模式让注册表扫描逻辑可以被脚本验证。

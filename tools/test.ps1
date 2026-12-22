@@ -1,9 +1,10 @@
 # tools/test.ps1 - run the whole verification suite.
 #
 #   1. build
-#   2. headless self-test  (registry scan + every mutation + undo)
-#   3. live GUI probe      (controls exist, list populates, search filters,
-#                           detail pane fills, lazy extension list expands)
+#   2. isolated registry and batch tests
+#   3. workspace preview (read only)
+#   4. headless self-test (temporary HKCU registrations)
+#   5. advanced GUI probe
 #
 # Usage: pwsh -File tools/test.ps1
 
@@ -31,6 +32,25 @@ Step 'build' {
     if ($LASTEXITCODE -ne 0) { throw "build failed" }
 }
 
+Step 'isolated history batch' {
+    $testExe = Join-Path $root 'build\HistoryTest.exe'
+    if (!$SkipBuild -or !(Test-Path $testExe)) {
+        & pwsh -NoProfile -File (Join-Path $root 'build.ps1') -HistoryTest -Toolchain "$Toolchain"
+        if ($LASTEXITCODE -ne 0) { throw "history build failed" }
+    }
+    Push-Location $root
+    try {
+        & $testExe | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "history fixture failed at line $LASTEXITCODE" }
+        Write-Host '  PASS  app catalog, menu switches, batch, conflict, rollback and undo'
+    } finally { Pop-Location }
+}
+
+Step 'cleanup workspace' {
+    & pwsh -NoProfile -File (Join-Path $root 'tools\verify-workspace.ps1')
+    if ($LASTEXITCODE -ne 0) { throw "workspace probe failed" }
+}
+
 Step 'headless self-test' {
     # A process with no threads left is a kernel zombie the host still holds a
     # handle to: it has no window and no code, and Kill() on it is denied.
@@ -39,7 +59,7 @@ Step 'headless self-test' {
         ForEach-Object { try { $_.Kill() } catch { } }
     Start-Sleep -Milliseconds 500
     $out = Join-Path $root 'build\selftest.txt'
-    Remove-Item $out -ErrorAction SilentlyContinue
+    if (Test-Path $out) { Remove-Item $out -Force -ErrorAction SilentlyContinue }
     $p = Start-Process -FilePath $exe -ArgumentList '--selftest', "`"$out`"" -PassThru -Wait
     Start-Sleep -Milliseconds 600
     $text = Get-Content $out -Encoding UTF8

@@ -39,6 +39,12 @@ public class Probe {
     public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
     public static int ClientWidth(IntPtr h) { RECT r; GetClientRect(h, out r); return r.Right - r.Left; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    // Centre of the window in screen coordinates.
+    public static int[] Center(IntPtr h) {
+        RECT r; GetWindowRect(h, out r);
+        return new int[] { (r.Left + r.Right) / 2, (r.Top + r.Bottom) / 2 };
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
@@ -118,13 +124,17 @@ public class Probe {
     public static int Style(IntPtr h) { return GetWindowLong(h, GWL_STYLE); }
 
     // Find the app's modal common dialog (#32770) - that is the file picker.
-    public static IntPtr FindDialog(uint want) {
+    public static IntPtr FindDialog(uint want) { return FindByClass(want, "#32770"); }
+
+    // The settings sheet is a hand-made window (class RkmSettings), not a
+    // message box - looking only for #32770 silently misses it.
+    public static IntPtr FindByClass(uint want, string cls) {
         IntPtr found = IntPtr.Zero;
         EnumWindows(delegate(IntPtr h, IntPtr p) {
             uint pid; GetWindowThreadProcessId(h, out pid);
             if (pid == want) {
                 var c = new StringBuilder(64); GetClassName(h, c, 64);
-                if (c.ToString() == "#32770") { found = h; return false; }
+                if (c.ToString() == cls) { found = h; return false; }
             }
             return true;
         }, IntPtr.Zero);
@@ -158,6 +168,58 @@ $fail = 0
 function Check([bool]$cond, [string]$label) {
     if ($cond) { Write-Host "  PASS  $label" -ForegroundColor Green }
     else       { Write-Host "  FAIL  $label" -ForegroundColor Red; $script:fail++ }
+}
+
+# Cleanup helper. A path that is already gone is not an error - and on a machine
+# with a delete guard, Remove-Item on a missing path can abort the whole probe.
+function Remove-IfExists([string[]]$paths) {
+    foreach ($p in $paths) {
+        if ($p -and (Test-Path -LiteralPath $p)) {
+            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# A dialog appears only once the app gets around to it - and right after a tree
+# expansion it may be busy for a while. Poll instead of guessing a sleep.
+function Wait-Dialog([int]$timeoutSec = 15) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
+        $d = [Probe]::FindDialog($proc.Id)
+        if ($d -ne [IntPtr]::Zero) { return $d }
+        Start-Sleep -Milliseconds 250
+    }
+    return [IntPtr]::Zero
+}
+
+# The body of a message box lives in its Static children.
+function DialogText([IntPtr]$h) {
+    if ($h -eq [IntPtr]::Zero) { return '' }
+    $st = [Probe]::Children($h) | Where-Object { $_.Cls -eq 'Static' }
+    if (-not $st) { return '' }
+    return ($st | ForEach-Object { $_.Text }) -join ' '
+}
+
+# The settings sheet is a hand-made window (class RkmSettings), not a message box.
+function Wait-Settings([int]$timeoutSec = 20) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
+        $d = [Probe]::FindByClass($proc.Id, 'RkmSettings')
+        if ($d -ne [IntPtr]::Zero) { return $d }
+        Start-Sleep -Milliseconds 250
+    }
+    return [IntPtr]::Zero
+}
+
+# Wait until a dialog that was just dismissed is really gone - otherwise the next
+# lookup can hand back the same window and the assertions read stale text.
+function Wait-Gone([IntPtr]$h, [int]$timeoutSec = 15) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
+        if (-not [Click]::IsWindow($h)) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
 }
 
 # The menu is built by worker processes in the background, so the probe has to
@@ -195,7 +257,7 @@ Start-Sleep -Milliseconds 500
 # The mode is remembered in %LOCALAPPDATA%\RightKeyManager\ui.txt; drop it so the
 # app always starts in 简单模式 and this probe stays deterministic.
 $uiFile = Join-Path $env:LOCALAPPDATA 'RightKeyManager\ui.txt'
-Remove-Item $uiFile -Force -ErrorAction SilentlyContinue
+Remove-IfExists $uiFile
 
 # off.txt holds the menu items the user switched off, and the app reads it once
 # at start up. This probe switches items off as well, so park it *before* the app
@@ -203,11 +265,11 @@ Remove-Item $uiFile -Force -ErrorAction SilentlyContinue
 # (any of them can match this target) must not skew the row counts here.
 $offFile = Join-Path $env:LOCALAPPDATA 'RightKeyManager\off.txt'
 $offBak  = Join-Path $env:TEMP 'rkm-probe-off.bak'
-Remove-Item $offBak -Force -ErrorAction SilentlyContinue
+Remove-IfExists $offBak
 if (Test-Path $offFile) { Copy-Item $offFile $offBak -Force }
-Remove-Item $offFile -Force -ErrorAction SilentlyContinue
+Remove-IfExists $offFile
 
-$proc = Start-Process -FilePath $Exe -PassThru
+$proc = Start-Process -FilePath $Exe -ArgumentList '--advanced' -NoNewWindow -PassThru
 Start-Sleep -Seconds $WaitSeconds
 $proc.Refresh()
 if ($proc.MainWindowHandle -eq [IntPtr]::Zero) { Start-Sleep -Seconds 2; $proc.Refresh() }
@@ -222,7 +284,7 @@ $classes = $kids | ForEach-Object { $_.Cls }
 Check ($classes -contains 'SysTreeView32') 'scope TreeView exists'
 Check ($classes -contains 'SysListView32') 'entry ListView exists'
 Check ($classes -contains 'Edit')          'Edit controls exist (search + detail)'
-Check (($kids | Where-Object { $_.Cls -eq 'Button' }).Count -eq 13) '13 buttons exist (11 actions + 2 modes)'
+Check (($kids | Where-Object { $_.Cls -eq 'Button' -and $_.Id -lt 1200 }).Count -eq 16) '16 buttons exist (14 actions + 2 modes)'
 Check ($classes -contains 'Static')        'status/static labels exist'
 
 $tree = ($kids | Where-Object { $_.Cls -eq 'SysTreeView32' } | Select-Object -First 1).H
@@ -252,11 +314,12 @@ Check ($targetlabel -ne [IntPtr]::Zero -and $targetlabel -ne $null) 'target labe
 Write-Host "simple mode: tree visible = $([Probe]::Visible($tree))"
 Check (-not [Probe]::Visible($tree))        'simple mode hides the scope tree'
 Check ($listCount -eq 0)                    'simple mode starts with nothing picked'
-Check (-not (Vis 2))                        'simple mode hides the view toggle'
+Check ((Vis 2))                             'simple mode keeps the view toggle'
 Check (-not (Vis 3))                        'simple mode hides 刷新'
 Check (-not (Vis 7))                        'simple mode hides 删除'
 Check (-not (Vis 8))                        'simple mode hides 备份'
 Check (-not (Vis 10))                       'simple mode hides the classic-menu button'
+Check ((Vis 15))                            'simple mode keeps 清理打开方式 (open-with rows are visible here too)'
 Check ((Vis 4) -and (Vis 5) -and (Vis 6) -and (Vis 9)) 'simple mode keeps 禁用/启用/屏蔽/撤销'
 Check ((Vis 0) -and (Vis 1))                'simple mode keeps both pickers'
 Check ((Checked 11) -eq 1) '简单模式 button is checked by default'
@@ -278,6 +341,11 @@ Check ($labels -match '刷新') 'refresh button labelled'
 Check ($labels -match '禁用' -and $labels -match '启用') 'disable/enable buttons labelled'
 Check ($labels -match '经典菜单') 'win11 classic-menu button present'
 Check ($labels -match '简单模式' -and $labels -match '复杂模式') 'mode buttons labelled'
+Check ($labels -match '取消屏蔽') 'unblock button labelled'
+Check ($labels -match '添加项') 'add-item button labelled'
+Check ($labels -match '清理打开方式') 'clean-up button labelled'
+Check (-not [Probe]::Enabled((BtnH 15))) '清理 is disabled with nothing dead selected'
+Check ($labels -notmatch '备注') 'no 备注 toolbar button any more (it lives in the menu bar)'
 
 # the classic-menu button must only be live on Windows 11 (build >= 22000)
 $build = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
@@ -321,6 +389,223 @@ Check ($tlabel -match 'RightKeyManager\.exe') 'target label shows the picked fil
 Check ($tlabel -match '文件') 'target label reports the item kind'
 Check ($dtxt -match '模拟菜单：') 'mock menu view is the default for a target'
 Check ($stat -match '模拟菜单') 'status bar reports the mock menu'
+[Probe]::ClickButton($main, 2005)
+for ($i = 0; $i -lt 40 -and [Probe]::Text($detail) -notmatch '以下仅为注册记录'; $i++) {
+    Start-Sleep -Milliseconds 50
+}
+Check ([Probe]::Text($detail) -match '以下仅为注册记录') 'association report appears in detail pane'
+Check ([Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT) -eq $fileRows) 'diagnosis keeps menu rows'
+[Probe]::ClickButton($main, 2006)
+for ($i = 0; $i -lt 40; $i++) {
+    $lookup = [Probe]::FindDialog($proc.Id)
+    if ($lookup -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 50
+}
+Check ($lookup -ne [IntPtr]::Zero) 'association lookup accepts an uninstalled executable name'
+if ($lookup -ne [IntPtr]::Zero) {
+    $inputBox = ([Probe]::Children($lookup) | Where-Object Id -eq 311).H
+    [Probe]::SetText($inputBox, 'RkmMissingFixture.exe')
+    [Probe]::ClickButton($lookup, 1)
+    for ($i = 0; $i -lt 200 -and [Probe]::Text($detail) -notmatch 'RkmMissingFixture'; $i++) {
+        Start-Sleep -Milliseconds 100
+    }
+    Check ([Probe]::Text($detail) -match 'RkmMissingFixture') 'association lookup returns a report'
+    Check ([Probe]::Text($detail) -match '菜单注册与打开命令|Menu registrations and open commands') 'app inventory shows menu registrations'
+}
+# 只预览并取消，不提交任何清理。局部作用域避免覆盖主列表句柄。
+& {
+& {
+[Probe]::ClickButton($main,2010)
+for($i=0;$i -lt 300;$i++){
+ Start-Sleep -Milliseconds 100
+ if($i -eq 3){Check ([Probe]::Responds($main,500)) 'catalog scans in background'}
+ $browser=[Probe]::FindDialog($proc.Id)
+ if($browser -ne [IntPtr]::Zero -and [Probe]::Visible($browser) -and
+    ([Probe]::Children($browser) | Where-Object Id -eq 355)){break}
+}
+$sourceControls=[Probe]::Children($browser)
+function Get-CatalogControl($id){($sourceControls | Where-Object Id -eq $id).H}
+$sourceList=Get-CatalogControl 355
+$keyword=Get-CatalogControl 351
+$kind=Get-CatalogControl 352
+$open=Get-CatalogControl 1
+$all=[Probe]::Msg($sourceList,0x018B)
+Check ($all -gt 0) 'catalog contains sources'
+[Probe]::SetText($keyword,'RKM_NoSuchSource_947200')
+Check (([Probe]::Msg($sourceList,0x018B) -eq 0) -and ![Probe]::Enabled($open)) 'empty result disables management'
+[Probe]::SetText($keyword,'')
+[void][Probe]::MsgLP($kind,0x014e,[IntPtr]5,[IntPtr]0)
+[void][Probe]::MsgLP($browser,0x111,[IntPtr](65536+352),$kind)
+Check (![Probe]::Enabled($open)) 'read-only components cannot enter manager'
+[void][Probe]::MsgLP($kind,0x014e,[IntPtr]0,[IntPtr]0)
+[void][Probe]::MsgLP($browser,0x111,[IntPtr](65536+352),$kind)
+Check ([Probe]::Msg($sourceList,0x018B) -eq $all) 'all sources restored'
+
+[Probe]::ClickButton($browser,2)
+Start-Sleep -Milliseconds 350
+Check ([Probe]::Enabled($main)) 'catalog closes without changes'
+[Probe]::ClickButton($main,2011)
+for($i=0;$i -lt 300;$i++){
+ Start-Sleep -Milliseconds 100
+ if($i -eq 3){Check ([Probe]::Responds($main,500)) 'watch scans in background'}
+ $browser=[Probe]::FindDialog($proc.Id)
+ if($browser -ne [IntPtr]::Zero -and [Probe]::Visible($browser) -and
+    ([Probe]::Children($browser) | Where-Object Id -eq 355)){break}
+}
+$sourceControls=[Probe]::Children($browser)
+function Get-CatalogControl($id){($sourceControls | Where-Object Id -eq $id).H}
+Check ([Probe]::Visible((Get-CatalogControl 358))) 'baseline save visible'
+Check ([Probe]::Enabled((Get-CatalogControl 358))) 'nonempty scan enables save'
+Check ([Probe]::Text((Get-CatalogControl 357)).Length -gt 0) 'watch status shown'
+[Probe]::ClickButton($browser,2)
+Start-Sleep -Milliseconds 350
+Check ([Probe]::Enabled($main)) 'watch closes without saving'
+[Probe]::ClickButton($main,2012)
+[Probe]::ClickButton($main,2012)
+for($i=0;$i -lt 600;$i++){
+ Start-Sleep -Milliseconds 100
+ if($i -eq 3){Check ([Probe]::Responds($main,500)) 'health scans in background'}
+ $browser=[Probe]::FindDialog($proc.Id)
+ if($browser -ne [IntPtr]::Zero -and [Probe]::Visible($browser) -and
+    ([Probe]::Children($browser) | Where-Object Id -eq 355)){break}
+}
+$sourceControls=[Probe]::Children($browser)
+function Get-CatalogControl($id){($sourceControls | Where-Object Id -eq $id).H}
+Check (![Probe]::Visible((Get-CatalogControl 358))) 'health cannot save baselines'
+Check ([Probe]::Visible((Get-CatalogControl 359))) 'repair guide available in health check'
+Check ([Probe]::Msg((Get-CatalogControl 352),0x0146) -eq 4) 'four health filter choices'
+Check ([Probe]::Text($statuslabel) -notmatch '正在扫描|正在体检|正在检查|Scanning|Checking|current scan') 'health results clear busy status after repeated click'
+[Probe]::SetText((Get-CatalogControl 351),'RKM_Impossible_45092')
+Check (![Probe]::Enabled((Get-CatalogControl 1))) 'no association action for empty selection'
+Check (![Probe]::Enabled((Get-CatalogControl 359))) 'no repair for empty selection'
+[Probe]::SetText((Get-CatalogControl 351),'')
+if ([Probe]::Enabled((Get-CatalogControl 1))) {
+    [Probe]::ClickButton($browser,1)
+    $reportBox=$null
+    for($i=0;$i -lt 300;$i++) {
+        Start-Sleep -Milliseconds 100
+        $reportWin=[Probe]::FindDialog($proc.Id)
+        if ($reportWin -eq [IntPtr]::Zero) {continue}
+        $reportBox=([Probe]::Children($reportWin) | Where-Object Id -eq 370).H
+        if ($reportBox) {break}
+    }
+    Check ($null -ne $reportBox) 'association report opens in a dedicated window'
+    Check ([Probe]::Text($reportBox).Length -gt 0) 'association report contains text'
+    Check ([Probe]::Text($statuslabel) -match '已完成|report ready') 'diagnostic completion replaces scan status'
+    [Probe]::ClickButton($reportWin,2)
+} else {
+    [Probe]::ClickButton($browser,2)
+}
+Start-Sleep -Milliseconds 350
+Check ([Probe]::Enabled($main)) 'health closes without changes'
+
+
+}
+[Probe]::ClickButton($main,2009)
+Start-Sleep -Milliseconds 400
+$d=[Probe]::FindDialog($proc.Id)
+$edit=([Probe]::Children($d) | Where-Object Id -eq 311).H
+Check ($null -ne $edit) 'app manager accepts executable'
+[Probe]::SetText($edit,'Notepad--.exe')
+[Probe]::ClickButton($d,1)
+for($i=0;$i -lt 300;$i++){
+ Start-Sleep -Milliseconds 100
+ if($i -eq 4){Check ([Probe]::Responds($main,500)) 'app manager lookup runs asynchronously'}
+ $mgr=[Probe]::FindDialog($proc.Id)
+ if($mgr -ne [IntPtr]::Zero -and $mgr -ne $d -and [Probe]::Visible($mgr) -and
+    ([Probe]::Children($mgr) | Where-Object Id -eq 332)){break}
+ $mgr=[IntPtr]::Zero
+}
+if ($mgr -eq [IntPtr]::Zero) { throw "App manager timed out" }
+Check ($mgr -ne [IntPtr]::Zero) 'app manager opens'
+$children=[Probe]::Children($mgr)
+function Get-ManagerControl($id){($children | Where-Object Id -eq $id).H}
+Check ([Probe]::Text((Get-ManagerControl 332)) -match 'Notepad--') 'app report is available'
+Check ([Probe]::Text((Get-ManagerControl 336)).Length -gt 0) 'default app guidance'
+Check ($null -ne (Get-ManagerControl 334)) 'settings feedback area'
+Check ($null -ne (Get-ManagerControl 339)) 'manual rescan available'
+if([Probe]::Enabled((Get-ManagerControl 338))){
+ [Probe]::ClickButton($mgr,338)
+ Start-Sleep -Milliseconds 400
+ $review=[Probe]::FindDialog($proc.Id)
+ $body=([Probe]::Children($review) | Where-Object Id -eq 313).H
+ Check ([Probe]::Text($body) -match 'OpenWithProgids' -and [Probe]::Text($body) -match '_auto_file') 'paired references preview'
+ [Probe]::ClickButton($review,2)
+ Start-Sleep -Milliseconds 250
+ Check ([Probe]::Enabled($mgr)) 'cancel association cleanup'
+}
+$menuButton=Get-ManagerControl 335
+Check ($null -ne $menuButton) 'menu controls available'
+if([Probe]::Enabled($menuButton)){
+ [Probe]::ClickButton($mgr,335)
+ Start-Sleep -Milliseconds 400
+ $switch=[Probe]::FindDialog($proc.Id)
+ $switchKids=[Probe]::Children($switch)
+ $switchList=($switchKids | Where-Object Id -eq 341).H
+ $switchDetail=($switchKids | Where-Object Id -eq 342).H
+ $count=[Probe]::Msg($switchList,0x018B)
+ Check ($count -gt 0) 'switchable menu rows'
+ Write-Host "menu count $count"
+ $source=[Probe]::Text($switchDetail)
+ Check ($source -match 'Notepad--') 'menu source displayed'
+ [Probe]::ClickButton($switch,343)
+ Start-Sleep -Milliseconds 350
+ $confirm=[Probe]::FindDialog($proc.Id)
+ if($confirm -eq $switch -or $confirm -eq [IntPtr]::Zero){throw 'confirmation missing'}
+ [Probe]::ClickButton($confirm,7)
+ Start-Sleep -Milliseconds 350
+ Check ([Probe]::Enabled($switch)) 'declining leaves switch dialog open'
+ [Probe]::ClickButton($switch,2)
+ Start-Sleep -Milliseconds 250
+ Check ([Probe]::Enabled($mgr)) 'close menu controls'
+}
+
+foreach($id in @(322,327)){
+ $list=Get-ManagerControl $id
+ $n=[Probe]::Msg($list,[Probe]::LVM_GETITEMCOUNT)
+ Write-Host "group $id rows $n"
+ $review=Get-ManagerControl ($id+3)
+ Check (-not [Probe]::Enabled($review)) 'starts unchecked'
+ if(!$n){continue}
+ [Probe]::ClickButton($mgr,($id+1))
+ Start-Sleep -Milliseconds 250
+ Check ([Probe]::Enabled($review)) 'select all enables preview'
+ [Probe]::ClickButton($mgr,($id+3))
+ Start-Sleep -Milliseconds 400
+ $preview=[Probe]::FindDialog($proc.Id)
+ $body=([Probe]::Children($preview) | Where-Object Id -eq 313).H
+ Check ($null -ne $body) 'review opens'
+ $text=[Probe]::Text($body)
+ Check ($text -match 'Notepad--') 'review shows matched items'
+ [Probe]::ClickButton($preview,2)
+ Start-Sleep -Milliseconds 300
+ Check ([Probe]::Enabled($mgr)) 'cancel returns to manager'
+ [Probe]::ClickButton($mgr,($id+2))
+ Start-Sleep -Milliseconds 200
+ Check (-not [Probe]::Enabled($review)) 'deselect disables preview'
+}
+[Probe]::ClickButton($mgr,2)
+Start-Sleep -Milliseconds 300
+Check ([Probe]::Enabled($main)) 'manager closes'
+}
+[Probe]::ClickButton($main, 2008)
+for ($i = 0; $i -lt 40; $i++) {
+    $historyDialog = [Probe]::FindDialog($proc.Id)
+    if ($historyDialog -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 50
+}
+Check ($historyDialog -ne [IntPtr]::Zero) 'history review opens a filename prompt'
+if ($historyDialog -ne [IntPtr]::Zero) {
+    [Probe]::ClickButton($historyDialog, 2)
+    Start-Sleep -Milliseconds 250
+    Check ([Probe]::FindDialog($proc.Id) -eq [IntPtr]::Zero) 'history prompt cancels without cleaning'
+}
+[Probe]::ClickButton($main, 2007)
+Start-Sleep -Milliseconds 400
+Check ([Probe]::Responds($main, 500)) 'menu comparison runs asynchronously'
+Check (Wait-Load 120) 'comparison worker finished'
+Check ([Probe]::Text($detail) -match '菜单复核|Menu comparison') 'comparison reports the menu delta'
+
 Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'mock menu hides the column header'
 Check (-not [Probe]::Visible($tree)) 'simple mode stays single-pane with a target loaded'
 
@@ -348,7 +633,7 @@ Check ($colW -lt $cliW - 40) 'menu column does not stretch across the window'
 # Ask the worker for the same menu the GUI is showing, so the check knows which
 # row owns a submenu and how many rows are inside it.
 $dump = Join-Path $env:TEMP "rkm-probe-menu.txt"
-Remove-Item $dump -ErrorAction SilentlyContinue
+Remove-IfExists $dump
 $worker = Start-Process -FilePath $Exe -PassThru -Wait -NoNewWindow `
           -ArgumentList @('--menudump', $dump, (Resolve-Path $Exe).Path)
 Start-Sleep -Milliseconds 400
@@ -446,7 +731,7 @@ if ($subIdx -ge 0) {
     $verbKey = "$progKey\shell\RkmUiVerb"
     $extKey  = 'HKCU:\Software\Classes\.rkmprobe'
     $tmpFile = Join-Path $env:TEMP 'rkm-uiprobe.rkmprobe'
-    Remove-Item $extKey, $progKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-IfExists @($extKey, $progKey)
     New-Item -Path "$verbKey\command" -Force | Out-Null
     Set-ItemProperty -Path $verbKey -Name '(Default)' -Value '界面探测项'
     Set-ItemProperty -Path "$verbKey\command" -Name '(Default)' -Value 'cmd.exe /c echo hi'
@@ -464,7 +749,7 @@ if ($subIdx -ge 0) {
     Check ($stView -match '模拟菜单') 'a second target in 简单模式 still opens the mock menu'
 
     $dump2 = Join-Path $env:TEMP 'rkm-probe-menu2.txt'
-    Remove-Item $dump2 -ErrorAction SilentlyContinue
+    Remove-IfExists $dump2
     [void](Start-Process -FilePath $Exe -PassThru -Wait -NoNewWindow `
                          -ArgumentList @('--menudump', $dump2, $tmpFile))
     $m2 = @(([IO.File]::ReadAllText($dump2, [Text.Encoding]::Unicode) -split "`r`n") |
@@ -479,6 +764,16 @@ if ($subIdx -ge 0) {
     Check ($sel -eq $verbIdx) 'clicked the probe verb row'
     $d0 = ([Probe]::Text($detail) -replace "`r`n", ' | ')
     Check ($d0 -match 'RkmUiVerb') 'the row is traced to our registry verb'
+
+    # ---- the view toggle works in 简单模式 too ------------------------------
+    [Probe]::ClickButton($main, 1102)              # IDC_BTN_BASE + BTN_VIEW
+    Start-Sleep -Milliseconds 800
+    Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -eq 0) '简单模式 can switch to the registry list'
+    [Probe]::ClickButton($main, 1102)
+    [void](Wait-Load 120)
+    Check (([Probe]::Style($list) -band [Probe]::LVS_NOCOLUMNHEADER) -ne 0) 'and back to the mock menu'
+    $sel = Click-Row $verbIdx
+    Check ($sel -eq $verbIdx) 're-selected the probe verb row after the view toggle'
 
     $beforeRows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
     # 禁用/启用 append to the user's undo journal; keep it exactly as it was.
@@ -514,7 +809,7 @@ if ($subIdx -ge 0) {
     # survives, so the row can only come back from that file.
     $proc.Kill()
     Start-Sleep -Milliseconds 800
-    $proc = Start-Process -FilePath $Exe -PassThru
+    $proc = Start-Process -FilePath $Exe -ArgumentList '--advanced' -NoNewWindow -PassThru
     Start-Sleep -Seconds $WaitSeconds
     $proc.Refresh()
     $main = $proc.MainWindowHandle
@@ -567,6 +862,7 @@ if ($subIdx -ge 0) {
     [Probe]::SetText($search, '')
     Start-Sleep -Milliseconds 400
     $rowsU = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+    Write-Host "after undo: rows $rowsU (before $beforeRows)"
     Check ($rowsU -eq $beforeRows) '撤销 keeps the list as it is'
 
     # 禁用 again, for the 启用 path: the row is still the kept one, so find it by
@@ -604,14 +900,14 @@ if ($subIdx -ge 0) {
     [Probe]::SetText($search, '')
     Start-Sleep -Milliseconds 300
 
-    Remove-Item $extKey, $progKey -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item $tmpFile, $dump2 -Force -ErrorAction SilentlyContinue
+    Remove-IfExists @($extKey, $progKey)
+    Remove-IfExists @($tmpFile, $dump2)
     if (Test-Path $journalBak) { Copy-Item $journalBak $journal -Force; Remove-Item $journalBak -Force }
     # off.txt exactly as the user had it (or gone, if they had none)
     if (Test-Path $offBak) { Copy-Item $offBak $offFile -Force; Remove-Item $offBak -Force }
-    else { Remove-Item $offFile -Force -ErrorAction SilentlyContinue }
+    else { Remove-IfExists $offFile }
 }
-Remove-Item $dump -ErrorAction SilentlyContinue
+Remove-IfExists $dump
 
 # ---- 复杂模式: everything comes back, and it starts on the registry list ---
 [Probe]::ClickButton($main, 1112)      # IDC_BTN_BASE + BTN_MODE_COMPLEX
@@ -620,6 +916,7 @@ Write-Host "complex mode: tree visible = $([Probe]::Visible($tree))"
 Check ([Probe]::Visible($tree))          'complex mode shows the scope tree'
 Check (Vis 2)                            'complex mode shows the view toggle'
 Check ((Vis 3) -and (Vis 7) -and (Vis 8) -and (Vis 10)) 'complex mode shows 刷新/删除/备份/经典菜单'
+Check (Vis 15)                           'complex mode shows 清理打开方式'
 Check ((Checked 12) -eq 1) '复杂模式 button becomes checked'
 Check ((Checked 11) -eq 0) '简单模式 button is unchecked'
 
@@ -666,11 +963,8 @@ $dtxt = ([Probe]::Text($detail) -replace "`r`n", ' | ')
 Write-Host "detail pane: $($dtxt.Substring(0, [Math]::Min(200, $dtxt.Length)))"
 Check ($dtxt -match '路径:|菜单项:') 'detail pane describes the selected row'
 
-# lazy loading: expanding the "文件类型" node must enumerate extensions on demand.
-# Expand every root - only the extension node has a large child list, so this
-# stays correct no matter how the tree is reordered.
-# TVM_GETNEXTITEM passes an opaque item handle back to the same window, so it is
-# safe across processes; TVGN_ROOT=0, TVGN_NEXT=1, TVM_EXPAND=0x1102, TVE_EXPAND=2.
+# lazy loading: expanding the "文件类型" node must enumerate extensions on demand
+# and must NOT duplicate extensions when collapsed and re-expanded.
 $item = [Probe]::MsgLP($tree, 0x110A, [IntPtr]0, [IntPtr]0)
 $roots = @()
 while ($item -ne [IntPtr]::Zero -and $roots.Count -lt 40) {
@@ -678,20 +972,45 @@ while ($item -ne [IntPtr]::Zero -and $roots.Count -lt 40) {
     $item = [Probe]::MsgLP($tree, 0x110A, [IntPtr]1, $item)   # wParam=flag, lParam=item
 }
 Write-Host "root scope nodes: $($roots.Count)"
-Check ($roots.Count -ge 12) 'all scope roots present'
+Check ($roots.Count -ge 15) 'all scope roots present (including MSIX/ShellNew/SendTo)'
 $before = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
 foreach ($r in $roots) { [void][Probe]::MsgLP($tree, 0x1102, [IntPtr]2, $r) }
 Start-Sleep -Milliseconds 3000
 $after = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
 Write-Host "tree items before/after expanding every root: $before -> $after"
 Check ($after -gt $before + 5) 'lazy extension list loads on expand'
+# Collapse and re-expand all roots: count must remain identical (no duplicates).
+foreach ($r in $roots) { [void][Probe]::MsgLP($tree, 0x1102, [IntPtr]1, $r) }
+Start-Sleep -Milliseconds 300
+foreach ($r in $roots) { [void][Probe]::MsgLP($tree, 0x1102, [IntPtr]2, $r) }
+Start-Sleep -Milliseconds 500
+$after2 = [Probe]::Msg($tree, [Probe]::TVM_GETCOUNT)
+Check ($after2 -eq $after) 're-expanding file types does not duplicate extension nodes'
+
+# ---- 设置 > 语言 must open centred, not glued to the top-left corner -----
+# Modal as well, so it is closed before the next probe runs. The command is
+# posted, not sent: the handler opens a modal dialog, and a blocking send would
+# return only once that dialog closes - which the probe itself has to do.
+[Probe]::ClickButton($main, 2002)      # WM_COMMAND, IDM_SETTINGS
+$sdlg = Wait-Settings 20
+Write-Host "settings dialog: $sdlg  title: $([Probe]::Title($sdlg))"
+Check ($sdlg -ne [IntPtr]::Zero) '设置 > 语言 opens the settings dialog'
+if ($sdlg -ne [IntPtr]::Zero) {
+    $mc = [Probe]::Center($main)
+    $dc = [Probe]::Center($sdlg)
+    Write-Host "main centre: $($mc[0]),$($mc[1])   dialog centre: $($dc[0]),$($dc[1])"
+    Check ((!($dc[0] -eq 0 -and $dc[1] -eq 0)) -and
+           ([Math]::Abs($dc[0] - $mc[0]) -lt 60) -and
+           ([Math]::Abs($dc[1] - $mc[1]) -lt 60)) 'settings dialog is centred on the main window'
+    [Probe]::CloseWindow($sdlg); Start-Sleep -Seconds 2
+}
+$proc.Refresh()
+Check (-not $proc.HasExited) 'app survives the settings dialog'
 
 # ---- the file picker must really open (hand-written COM vtable path) ----
-# This is the last check on purpose: the dialog is modal, so it has to be closed
-# before anything else could run.
+# The modal dialogs below have to be closed before anything else can run.
 [Probe]::ClickButton($main, 1100)      # IDC_BTN_BASE + BTN_PICKFILE
-Start-Sleep -Seconds 4
-$dlg = [Probe]::FindDialog($proc.Id)
+$dlg = Wait-Dialog 20
 $dtitle = if ($dlg -ne [IntPtr]::Zero) { [Probe]::Title($dlg) } else { '' }
 Write-Host "picker dialog: $dlg  title: $dtitle"
 Check ($dlg -ne [IntPtr]::Zero) 'file picker dialog opens'
@@ -699,6 +1018,187 @@ Check ($dtitle -match '选择文件') 'picker dialog carries the right title'
 if ($dlg -ne [IntPtr]::Zero) { [Probe]::CloseWindow($dlg); Start-Sleep -Seconds 2 }
 $proc.Refresh()
 Check (-not $proc.HasExited) 'app survives the picker'
+
+# ---- the 备注 menu item must open the explainer dialog -------------------
+# Also modal, so it is closed right after being inspected. Posted, not sent -
+# same reason as the settings dialog above.
+[Probe]::ClickButton($main, 2001)      # WM_COMMAND, IDM_NOTE_ABOUT
+$ndlg = Wait-Dialog 20
+$ntitle = if ($ndlg -ne [IntPtr]::Zero) { [Probe]::Title($ndlg) } else { '' }
+$nbody = DialogText $ndlg
+Write-Host "note dialog: $ndlg  title: $ntitle  body: $nbody"
+Check ($ndlg -ne [IntPtr]::Zero) 'note button opens a dialog'
+Check ($ntitle -match '关于本程序') 'note dialog carries the right title'
+Check ($nbody -match '禁用' -and $nbody -match '屏蔽') 'note dialog explains 禁用 vs 屏蔽'
+if ($ndlg -ne [IntPtr]::Zero) { [Probe]::CloseWindow($ndlg); Start-Sleep -Seconds 2 }
+$proc.Refresh()
+Check (-not $proc.HasExited) 'app survives the note dialog'
+
+# ---- 清理打开方式: a dead "open with" entry can be cleaned up, then undone ----
+# An uninstalled program leaves its name in the extension's "open with" history
+# and an Applications\<exe> registration pointing at a file that no longer
+# exists. Those rows are not menu verbs, so 禁用/屏蔽/删除 are all grey; this is
+# the only action that can remove them, and one 撤销 must put all of it back.
+$ghostExt  = '.rkmowghost'
+$ghostRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ghostExt"
+$ghostOW   = "$ghostRoot\OpenWithList"
+$ghostApp  = 'HKCU:\Software\Classes\Applications\RkmGhost.exe'
+Remove-IfExists $ghostRoot
+Remove-IfExists $ghostApp
+New-Item -Path $ghostOW -Force | Out-Null
+New-ItemProperty -Path $ghostOW -Name 'a' -Value 'RkmGhost.exe' -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $ghostOW -Name 'MRUList' -Value 'a' -PropertyType String -Force | Out-Null
+New-Item -Path "$ghostApp\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "$ghostApp\shell\open\command" -Name '(default)' `
+    -Value '"C:\__rkm_missing__\RkmGhost.exe" "%1"'
+$ghostFile = Join-Path $env:TEMP 'rkm-ghost.rkmowghost'
+'x' | Set-Content $ghostFile
+
+[Probe]::SendTarget($main, $ghostFile)
+[void](Wait-Load 120)
+[Probe]::SetText($search, 'RkmGhost')
+Start-Sleep -Milliseconds 900
+$grows = [Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT)
+Write-Host "ghost rows: $grows"
+Check ($grows -eq 1) 'a dead "open with" entry shows up as one row'
+
+[Click]::Row($list, 40, 34)
+Start-Sleep -Milliseconds 1000
+$gd = ([Probe]::Text($detail) -replace "`r`n", ' | ')
+Write-Host "ghost detail: $($gd.Substring(0, [Math]::Min(170, $gd.Length)))"
+Check ($gd -match '应用注册项：存在' -and $gd -match '程序文件：不存在') 'the detail pane explains why the entry is dead'
+Check ($gd -match '默认应用') 'the detail pane points at 默认应用 for changing the default program'
+Check ($gd -match '清理打开方式') 'the detail pane says which action can remove it'
+Check ([Probe]::Enabled((BtnH 15))) '清理 is enabled once the dead row is selected'
+
+[Probe]::ClickButton($main, 1115)      # IDC_BTN_BASE + BTN_CLEAN
+$cdlg = Wait-Dialog 15
+$ctext = DialogText $cdlg
+Write-Host "confirm dialog: $cdlg  body: $ctext"
+Check ($cdlg -ne [IntPtr]::Zero) '清理 asks for confirmation before touching the registry'
+Check ($ctext -match '撤销') 'the confirmation promises the change can be undone'
+if ($cdlg -ne [IntPtr]::Zero) {
+    [Probe]::ClickButton($cdlg, 6)                                 # IDYES
+    [void](Wait-Gone $cdlg 15)
+}
+$rdlg = Wait-Dialog 15
+$rtext = DialogText $rdlg
+Write-Host "result dialog: $rdlg  body: $rtext"
+Check ($rdlg -ne [IntPtr]::Zero) '清理 reports what it did'
+Check ($rtext -match '移除|Removed') 'the result names the cleanup'
+for ($i = 0; $i -lt 4; $i++) {
+    $d = [Probe]::FindDialog($proc.Id)
+    if ($d -eq [IntPtr]::Zero) { break }
+    [Probe]::ClickButton($d, 1)                                    # IDOK
+    Start-Sleep -Milliseconds 500
+    if ([Click]::IsWindow($d)) { [Probe]::CloseWindow($d) }
+    Start-Sleep -Milliseconds 500
+}
+Start-Sleep -Seconds 1
+$gleft = [bool](Get-ItemProperty -Path $ghostOW -Name 'a' -ErrorAction SilentlyContinue)
+Write-Host "after clean: history value left = $gleft, app key left = $(Test-Path $ghostApp), rows = $([Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT))"
+Check (-not $gleft) 'the "open with" history value is gone from the registry'
+Check (-not (Test-Path $ghostApp)) 'the dead app registration is gone from the registry'
+Check ([Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT) -eq 0) 'the cleaned row leaves the list'
+Check ([Probe]::Text($statuslabel) -match '已清理') 'the status bar reports the cleanup'
+Check ([Probe]::Enabled((BtnH 9))) '撤销 is live after the cleanup'
+
+[Probe]::ClickButton($main, 1109)      # IDC_BTN_BASE + BTN_UNDO
+$u1 = Wait-Dialog 15
+$umsg = DialogText $u1
+Write-Host "undo dialog: $u1  body: $umsg"
+Check ($umsg -match '已撤销清理') '撤销 reports that both halves came back'
+for ($i = 0; $i -lt 4; $i++) {
+    $d = [Probe]::FindDialog($proc.Id)
+    if ($d -eq [IntPtr]::Zero) { break }
+    [Probe]::ClickButton($d, 1)
+    Start-Sleep -Milliseconds 500
+    if ([Click]::IsWindow($d)) { [Probe]::CloseWindow($d) }
+    Start-Sleep -Milliseconds 500
+}
+Start-Sleep -Seconds 1
+$gback = [bool](Get-ItemProperty -Path $ghostOW -Name 'a' -ErrorAction SilentlyContinue)
+Write-Host "after undo: history value back = $gback, app key back = $(Test-Path $ghostApp), rows = $([Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT))"
+Check $gback 'one 撤销 puts the history value back'
+Check (Test-Path $ghostApp) 'one 撤销 puts the app registration back'
+Check ([Probe]::Msg($list, [Probe]::LVM_GETITEMCOUNT) -eq 1) 'the row is listed again after the undo'
+Check ([Probe]::Text($statuslabel) -notmatch '^已清理') 'the cleanup message is cleared once it is undone'
+
+[Probe]::SetText($search, '')
+Remove-IfExists $ghostRoot
+Remove-IfExists $ghostApp
+Remove-IfExists $ghostFile
+$proc.Refresh()
+Check (-not $proc.HasExited) 'app survives the cleanup and its undo'
+
+# ---- 工具 > 清理注册表残留: its own window, its own list ------------------
+# The leftovers window is a separate top-level window (class RkmOrphan). It must
+# open, scan on its own, list what it finds, and let the user tick rows. It is
+# NOT modal: the main window stays usable while it is up.
+$orphItem = 'HKCU:\Software\Classes\.rkmorphprobe'
+Remove-IfExists $orphItem
+New-Item -Path $orphItem -Force | Out-Null
+Set-ItemProperty -Path $orphItem -Name '(default)' -Value 'Rkm.Orphan.Missing.9'
+
+[Probe]::ClickButton($main, 2004)      # IDM_ORPHAN
+# FindByClass takes the owning process id, and the window is created from a
+# posted WM_COMMAND, so give it a moment to appear.
+$orph = [IntPtr]::Zero
+for ($i = 0; $i -lt 40 -and $orph -eq [IntPtr]::Zero; $i++) {
+    Start-Sleep -Milliseconds 100
+    $orph = [Probe]::FindByClass([uint32]$proc.Id, 'RkmOrphan')
+}
+Check ($orph -ne [IntPtr]::Zero) '工具 > 清理注册表残留 opens its window'
+if ($orph -ne [IntPtr]::Zero) {
+    $orphKids = [Probe]::Children($orph)
+    $orphList = ($orphKids | Where-Object { $_.Cls -eq 'SysListView32' } | Select-Object -First 1).H
+    $orphStatus = ($orphKids | Where-Object { $_.Id -eq 2405 } | Select-Object -First 1).H
+    Check ($orphList -ne [IntPtr]::Zero) 'the leftovers window has its own list'
+
+    # opening it scans immediately, so the dangling probe must already be listed
+    Start-Sleep -Milliseconds 1200
+    $orn = [Probe]::Msg($orphList, [Probe]::LVM_GETITEMCOUNT)
+    Write-Host "orphan window rows = $orn"
+    Check ($orn -ge 1) 'opening the window scans and lists leftovers'
+    Check ([Probe]::Text($orphStatus) -match '残留|leftover') 'the status line reports the leftover count'
+
+    # the confirm button must stay dead until something is ticked
+    $orphClean = ($orphKids | Where-Object { $_.Id -eq 2413 } | Select-Object -First 1).H
+    $orphHklm  = ($orphKids | Where-Object { $_.Id -eq 2406 } | Select-Object -First 1).H
+    Check ($orphHklm -ne [IntPtr]::Zero) 'the leftovers window has the optional HKLM checkbox'
+    Check (-not [Probe]::Enabled($orphClean)) '清理选中项 is disabled with nothing ticked'
+
+    # Select All / Select None / click checkbox on row 0 (LVS_OWNERDATA regression guard)
+    [Probe]::ClickButton($orph, 2411)   # IDC_OR_ALL
+    Start-Sleep -Milliseconds 400
+    Check ([Probe]::Enabled($orphClean)) '全选 enables 清理选中项'
+    # 只读导出与界面的全选数量必须一致，不触发清理。
+    $report = Join-Path (Split-Path $Exe -Parent) "orphan-ui-$PID.txt"
+    try {
+        & $Exe --orphan $report | Out-Null
+        $rows = Get-Content -Encoding utf8 $report
+        $total = @($rows | Where-Object { $_ -match '^\[\d+\]' }).Count
+        $locked = @($rows | Where-Object { $_ -match 'detail= (【[^】]*只读[^】]*】|\[[^\]]*read-only\])' }).Count
+        $counts = [regex]::Matches([Probe]::Text($orphStatus), '\d+')
+        Check ($counts.Count -ge 2 -and [int]$counts[0].Value -eq $total -and [int]$counts[1].Value -eq ($total - $locked)) 'select all skips read-only associations'
+    } finally { Remove-Item -LiteralPath $report -ErrorAction SilentlyContinue }
+
+    [Probe]::ClickButton($orph, 2412)   # IDC_OR_NONE
+    Start-Sleep -Milliseconds 400
+    Check (-not [Probe]::Enabled($orphClean)) '全不选 disables 清理选中项 again'
+    [Click]::Row($orphList, 12, 34)
+    Start-Sleep -Milliseconds 400
+    Check ([Probe]::Enabled($orphClean)) 'clicking row 0 checkbox toggles selection in virtual ListView'
+
+    # non-modal: the main window must still answer
+    Check ([Probe]::Responds($main, 500)) 'the leftovers window does not block the main window'
+
+    [Probe]::CloseWindow($orph)
+    Start-Sleep -Milliseconds 400
+    Check (-not $proc.HasExited) 'app survives the leftovers window'
+}
+
+Remove-IfExists $orphItem
 
 # ---- the remembered mode must survive a restart, and 简单模式 must still work
 [Probe]::ClickButton($main, 1111)      # back to 简单模式
@@ -713,7 +1213,7 @@ Check ($uiTxt -match 'simple') 'the simple-mode choice is remembered too'
 Start-Sleep -Milliseconds 2000
 $proc.Kill()
 Start-Sleep -Milliseconds 700
-$proc = Start-Process -FilePath $Exe -PassThru
+$proc = Start-Process -FilePath $Exe -ArgumentList '--advanced' -NoNewWindow -PassThru
 Start-Sleep -Seconds $WaitSeconds
 $proc.Refresh()
 $main = $proc.MainWindowHandle

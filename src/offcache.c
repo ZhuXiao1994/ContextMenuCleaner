@@ -65,18 +65,27 @@ void off_load(void)
     CloseHandle(h);
     raw[got / sizeof(WCHAR)] = 0;
 
-    for (p = raw; *p; ) {
+    p = raw;
+    if (p[0] == 0xFEFF) p++;
+    for (; *p; ) {
         WCHAR *f[5];
+        WCHAR *eol = p;
         UINT k;
         OffRow *r;
 
+        while (*eol && *eol != L'\r' && *eol != L'\n') eol++;
+        if (*eol) {
+            *eol = 0;
+            eol++;
+            if (*eol == L'\n') eol++;
+        }
+
         for (k = 0; k < 5; k++) {
             f[k] = p;
-            while (*p && *p != L'\t' && *p != L'\r' && *p != L'\n') p++;
-            if (*p) { *p = 0; p++; }
+            while (*p && *p != L'\t') p++;
+            if (*p == L'\t') { *p = 0; p++; }
         }
-        while (*p && *p != L'\r' && *p != L'\n') p++;    /* rest of the line */
-        while (*p == L'\r' || *p == L'\n') p++;
+        p = eol;
 
         if (!f[0][0] || !f[1][0] || !f[3][0]) continue;  /* junk line */
         r = off_push();
@@ -154,5 +163,20 @@ BOOL off_remember(const Entry *e, const WCHAR *text, const WCHAR *after)
         memmove(g_off, g_off + (g_off_n - OFF_MAX), (size_t)OFF_MAX * sizeof(OffRow));
         g_off_n = OFF_MAX;
     }
+    return off_save();
+}
+
+BOOL off_forget(const Entry *e)
+{
+    UINT i, k = 0;
+
+    if (!e || !g_off_n) return TRUE;
+    for (i = 0; i < g_off_n; i++) {
+        if (off_matches(&g_off[i], e)) continue;
+        if (k != i) g_off[k] = g_off[i];
+        k++;
+    }
+    if (k == g_off_n) return TRUE;
+    g_off_n = k;
     return off_save();
 }

@@ -13,6 +13,9 @@
 #define SCOPE_DESKTOP  7    /* DesktopBackground             */
 #define SCOPE_FOLDER   8    /* Folder                        */
 #define SCOPE_LIBRARY  9    /* LibraryFolder                 */
+#define SCOPE_MSIX     10   /* Win11 MSIX new-menu verbs     */
+#define SCOPE_SHELLNEW 11   /* Right-click "New" templates   */
+#define SCOPE_SENDTO   12   /* Right-click "Send To" folder  */
 #define SCOPE_EXT      20   /* one file extension, e.g. .txt */
 #define SCOPE_PROGID   21   /* one ProgID, e.g. txtfile      */
 #define SCOPE_TARGET   22   /* one real file/folder path     */
@@ -46,5 +49,30 @@ void scan_list_progids(StrList *out);
 
 /* ProgIDs associated with an extension (default value, OpenWithProgids, ...). */
 void scan_ext_progids(const WCHAR *ext, StrList *out);
+
+/* Diagnose one "open with" entry (a bare exe name from OpenWithList).
+ *   registered : Classes\Applications\<exe> has a command line
+ *   present    : that command line's program file still exists
+ *   judged     : we could actually tell - the command named an absolute path
+ * When judged is FALSE the other two say nothing and the entry must not be
+ * called dead: a relative command ("notepad.exe") would otherwise look gone.
+ * path (optional) receives the resolved program path. */
+void scan_openwith_state(const WCHAR *exe, BOOL *registered, BOOL *present,
+                         BOOL *judged, WCHAR *path, size_t cap);
+
+/* Same as scan_openwith_state, but restricted to one hive (HKCU / HKLM64 / HKLM32). */
+void scan_openwith_state_hive(UINT hive, const WCHAR *exe, BOOL *registered,
+                              BOOL *present, BOOL *judged, WCHAR *path, size_t cap);
+
+/* Judge a raw shell command line (e.g. from shell\<verb>\command): extract its
+ * executable, expand env vars, require an absolute path, and test existence. */
+void scan_command_exe_state(const WCHAR *cmd, BOOL *present, BOOL *judged,
+                            WCHAR *path, size_t cap);
+
+/* Folder where disabled SendTo items are parked (%LOCALAPPDATA%\RightKeyManager\sendto-disabled). */
+void scan_sendto_disabled_dir(WCHAR *out, size_t cap);
+
+void scan_menu_source(EntryList *list, const Entry *e);
+void scan_menu_registrations(void (*visit)(const Entry *, void *), void *ctx);
 
 #endif /* RKM_SCAN_H */

@@ -69,4 +69,7 @@ BOOL menu_load(const WCHAR *outfile, MenuRow **rows, UINT *count,
 BOOL menu_load_handlers(const WCHAR *outfile, MenuHandlerItem **items, UINT *count,
                         WCHAR *marker, size_t marker_cap);
 
+BOOL menu_diff(const MenuRow *before, UINT n, const MenuRow *after, UINT m,
+               WCHAR *out, size_t cap, BOOL en);
+
 #endif /* RKM_MENU_H */

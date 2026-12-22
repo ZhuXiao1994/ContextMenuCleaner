@@ -1,4 +1,5 @@
 #include "pick.h"
+#include "lang.h"
 #include <objbase.h>
 #include <shobjidl.h>
 
@@ -20,14 +21,14 @@ BOOL pick_path(HWND owner, BOOL folder, WCHAR *out, size_t cap,
     if (hr == S_OK) uninit = TRUE;              /* we own this reference */
     else if (hr == S_FALSE) uninit = FALSE;     /* already initialised here */
     else if (hr != RPC_E_CHANGED_MODE) {
-        if (err && err_cap) wcpy(err, err_cap, L"无法初始化 COM，无法打开系统选择对话框。");
+        if (err && err_cap) wcpy(err, err_cap, tr(ID_ERR_PICK_COM));
         return FALSE;
     }
 
     hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IFileOpenDialog, (void **)&dlg);
     if (FAILED(hr)) {
-        if (err && err_cap) wcpy(err, err_cap, L"系统文件对话框不可用。");
+        if (err && err_cap) wcpy(err, err_cap, tr(ID_ERR_PICK_DLG));
         goto done;
     }
 
@@ -37,7 +38,7 @@ BOOL pick_path(HWND owner, BOOL folder, WCHAR *out, size_t cap,
         else        opt |= FOS_FILEMUSTEXIST;
         dlg->lpVtbl->SetOptions(dlg, opt);
     }
-    dlg->lpVtbl->SetTitle(dlg, folder ? L"选择文件夹" : L"选择文件");
+    dlg->lpVtbl->SetTitle(dlg, tr(folder ? ID_PICK_TITLE_DIR : ID_PICK_TITLE_FILE));
 
     if (FAILED(dlg->lpVtbl->Show(dlg, owner))) goto done;      /* cancel lands here */
     if (FAILED(dlg->lpVtbl->GetResult(dlg, &item))) goto done;

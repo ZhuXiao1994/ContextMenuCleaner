@@ -215,7 +215,13 @@ void wfmt(WCHAR *out, size_t cap, const WCHAR *fmt, ...)
             else if (*fmt == L'u') put_uint(tmp, 24, &k, __builtin_va_arg(ap, unsigned int), 10, 0);
             else                   put_uint(tmp, 24, &k, __builtin_va_arg(ap, unsigned int), 16, *fmt == L'X');
             tmp[k < 24 ? k : 23] = 0;
-            pad_str(out, cap, &i, tmp, width, left, fill);
+            /* Zero-padding a negative number puts zeros after '-', not before. */
+            if (fill == L'0' && !left && tmp[0] == L'-' && width > 0) {
+                put_ch(out, cap, &i, L'-');
+                pad_str(out, cap, &i, tmp + 1, width - 1, 0, L'0');
+            } else {
+                pad_str(out, cap, &i, tmp, width, left, fill);
+            }
             break;
         }
         case L'c': {
@@ -266,12 +272,18 @@ void sl_add(StrList *l, const WCHAR *s)
 
 void sl_sort(StrList *l)
 {
-    UINT i, j;
-    for (i = 1; i < l->n; i++) {
-        WCHAR *key = l->v[i];
-        j = i;
-        while (j > 0 && wicmp(l->v[j - 1], key) > 0) { l->v[j] = l->v[j - 1]; j--; }
-        l->v[j] = key;
+    /* Shell sort: O(N log^2 N), zero heap allocations, fast on thousands of items. */
+    UINT gap, i, j;
+    for (gap = l->n / 2; gap > 0; gap /= 2) {
+        for (i = gap; i < l->n; i++) {
+            WCHAR *key = l->v[i];
+            j = i;
+            while (j >= gap && wicmp(l->v[j - gap], key) > 0) {
+                l->v[j] = l->v[j - gap];
+                j -= gap;
+            }
+            l->v[j] = key;
+        }
     }
 }
 
@@ -312,11 +324,15 @@ void buf_adds(Buf *b, const char *s)
 
 void buf_addw(Buf *b, const WCHAR *s)
 {
-    /* UTF-8 encode */
+    /* UTF-8 encode, properly combining UTF-16 surrogate pairs for non-BMP chars. */
     for (; s && *s; s++) {
         unsigned int c = (unsigned int)*s;
         char t[4];
         int n;
+        if (c >= 0xD800 && c <= 0xDBFF && s[1] >= 0xDC00 && s[1] <= 0xDFFF) {
+            c = 0x10000u + (((c - 0xD800u) << 10) | ((unsigned int)s[1] - 0xDC00u));
+            s++;
+        }
         if (c < 0x80) { t[0] = (char)c; n = 1; }
         else if (c < 0x800) { t[0] = (char)(0xC0 | (c >> 6)); t[1] = (char)(0x80 | (c & 0x3F)); n = 2; }
         else if (c < 0x10000) { t[0] = (char)(0xE0 | (c >> 12)); t[1] = (char)(0x80 | ((c >> 6) & 0x3F)); t[2] = (char)(0x80 | (c & 0x3F)); n = 3; }
@@ -339,15 +355,18 @@ BOOL buf_save(const Buf *b, const WCHAR *path)
 
 void expand_env(const WCHAR *in, WCHAR *out, size_t cap)
 {
+    DWORD n;
+    if (!cap) return;
     if (!in) { out[0] = 0; return; }
-    if (!ExpandEnvironmentStringsW(in, out, (DWORD)cap)) wcpy(out, cap, in);
+    n = ExpandEnvironmentStringsW(in, out, (DWORD)cap);
+    if (!n || n > (DWORD)cap) wcpy(out, cap, in);
 }
 
 void now_stamp(WCHAR *out, size_t cap)
 {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wfmt(out, cap, L"%d-%d-%d %d:%d:%d",
+    wfmt(out, cap, L"%d-%02d-%02d %02d:%02d:%02d",
          (int)st.wYear, (int)st.wMonth, (int)st.wDay,
          (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
 }
