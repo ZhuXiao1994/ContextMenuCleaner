@@ -1,8 +1,12 @@
-# <img src="icon.png" width="48" alt=""> RightKeyManager
+# <img src="icon.png" width="48" alt=""> ContextMenuCleaner
+
+由 [www.tiredwork.icu](https://www.tiredwork.icu/) 开发 · [MIT 开源协议](LICENSE)
 
 [功能手册](docs/FEATURES.md) · [默认应用设置与 .jsonl 示例](docs/FEATURES.md#defaults) · [AI 与开发者功能索引](docs/FEATURE-MAP.md)
 
-RightKeyManager 是一个单文件 Windows 右键菜单管理器。按软件、文件类型或文件夹查找菜单项，清理失效关联，隐藏不常用的命令，并按批次撤销。
+**Windows Context Menu Cleaner** · Remove unwanted right-click menu entries and stale Open With records on Windows 10 and 11.
+
+ContextMenuCleaner 是一个单文件 Windows 右键菜单清理器。按软件、文件类型或文件夹查找菜单项，清理失效关联，隐藏不常用的命令，并按批次撤销。
 
 针对的痛点：**右键菜单太乱，尤其是某一种文件格式（比如 `.txt`、`.pdf`）下堆了一大堆用不上的项。**
 
@@ -20,7 +24,7 @@ RightKeyManager 是一个单文件 Windows 右键菜单管理器。按软件、�
 
 按软件查找会区分当前默认应用、待核对和旧引用。点「查看旧引用」可展开已由其他应用接管或程序注册已失效的只读记录。仅剩一个失效候选时，预览会注明只删除该候选，默认应用不变。
 
-若底栏显示「低完整性」，当前工作区仅供预览。开发目录的安全标签可能被编译产物继承。用 `pwsh -File build.ps1 -Publish` 发布到 `%LOCALAPPDATA%\Programs\RightKeyManager`，从那里启动。无需管理员权限或关闭防护。发布不会迁移旧版 `build\rkm-data` 里的备份和撤销日志。若提示本次未修改，无需恢复。
+若底栏显示「低完整性」，当前工作区仅供预览。开发目录的安全标签可能被编译产物继承。用 `pwsh -File build.ps1 -Publish` 发布到 `%LOCALAPPDATA%\Programs\ContextMenuCleaner`，从那里启动。无需管理员权限或关闭防护。发布不会迁移旧版 `build\rkm-data` 里的备份和撤销日志。若提示本次未修改，无需恢复。
 
 | 按软件清理 | 按文件清理 | 按文件夹清理 |
 | --- | --- | --- |
@@ -78,7 +82,7 @@ RightKeyManager 是一个单文件 Windows 右键菜单管理器。按软件、�
 
 如果某种类型只剩默认程序或 ProgID 引用，它不会进入清理预览。请在「设置 → 默认应用」中重新指定默认程序，再查看文件关联诊断和实际菜单。历史清理不会删除程序注册或自动更改默认应用。
 
-- **工具 → 右键菜单体检…** 在后台只读扫描。先看「优先检查」中的默认程序引用，再复核丢失文件、失效处理器和打开方式候选。「提示」包括空键、疑似重复的静态命令，可能无需处理。搜索扩展名（如 .jsonl）或程序名，双击文件关联结果或点击「查看关联诊断」，完成后会弹出独立报告窗口。关闭后仍可在主窗口下方查看报告。若默认程序已卸载，请到 Windows「设置 → 默认应用」重新指定。命令行可用 RightKeyManager.exe --health report.txt 导出 UTF-8 报告，分享前请检查路径和命令参数。结果按组统计，不能据此推断可删除项数。
+- **工具 → 右键菜单体检…** 在后台只读扫描。先看「优先检查」中的默认程序引用，再复核丢失文件、失效处理器和打开方式候选。「提示」包括空键、疑似重复的静态命令，可能无需处理。搜索扩展名（如 .jsonl）或程序名，双击文件关联结果或点击「查看关联诊断」，完成后会弹出独立报告窗口。关闭后仍可在主窗口下方查看报告。若默认程序已卸载，请到 Windows「设置 → 默认应用」重新指定。命令行可用 ContextMenuCleaner.exe --health report.txt 导出 UTF-8 报告，分享前请检查路径和命令参数。结果按组统计，不能据此推断可删除项数。
 - **体检结果 → 修复向导…** 选中一组结果后查看证据和可选操作。默认程序异常可打开 Windows 默认应用设置，搜索扩展名并选择应用，返回向导点「重新体检」。系统设置中的更改无法用本工具撤销。部分当前用户的失效命令可进入「按软件管理」重新查询，同名程序需核对路径。对通过检查的当前用户全局空菜单项，可在核对完整键路径后确认备份移除，主窗口可撤销上一步。其余项目只提供建议。重新体检会保留扩展名或搜索词，未找到匹配项时仍可清空搜索并检查其他结果。
 - **工具 → 检查菜单变化…** 整理完菜单后首次进入，点击「保存为基线」。安装或更新软件后再次进入，搜索「重新启用」或「新增」，核对路径，双击可管理的程序进入「菜单开关」逐项复核。处理完后重新扫描，再决定是否替换基线。关闭窗口不会保存。数据目录下的 menus-v1.bin 含路径和命令参数，请勿公开分享。此功能按需扫描，不常驻、不自动修改开关，也不检测「打开方式」的默认关联变化。
 - **工具 → 浏览右键菜单来源…** 后台扫描静态命令、COM 和 MSIX。搜索菜单名称、文件名、路径、ProgID 或 CLSID，可按类型筛选。详情会定位到第一个匹配位置。双击程序或点「管理选中的软件…」进入管理窗口。只读组件可以查来源，不能从这里直接修改。计数包含默认打开命令及重复注册视图，不代表右键菜单显示行数。
@@ -90,9 +94,9 @@ RightKeyManager 是一个单文件 Windows 右键菜单管理器。按软件、�
 选择带扩展名的文件或扩展名节点，等加载结束后点「工具 → 文件关联诊断」。在下方详情框滚动查看报告。清除历史后若仍有默认引用，请从「设置」进入默认应用修改，再次运行诊断，并对原文件点刷新核对实际菜单。报告只说明注册来源，无法证明 Explorer 采用了哪条记录。详见[规划与验收](docs/ASSOCIATIONS.md)。
 
 ```powershell
-.\build\RightKeyManager.exe --assoc assoc.txt .jsonl
-.\build\RightKeyManager.exe --defaults defaults.txt Notepad--.exe
-.\build\RightKeyManager.exe --apps apps.txt
+.\build\ContextMenuCleaner.exe --assoc assoc.txt .jsonl
+.\build\ContextMenuCleaner.exe --defaults defaults.txt Notepad--.exe
+.\build\ContextMenuCleaner.exe --apps apps.txt
 ```
 
 新版页面和操作示例见[清理工作区](docs/WORKSPACE.md)。
@@ -307,22 +311,22 @@ RightKeyManager 是一个单文件 Windows 右键菜单管理器。按软件、�
 ## 命令行
 
 ```powershell
-.\build\RightKeyManager.exe --dump out.txt target:"C:\path\file.txt"   # 某个真实文件的完整菜单（注册表视角）
-.\build\RightKeyManager.exe --dump out.txt target:"C:\Windows"         # 某个文件夹的完整菜单
-.\build\RightKeyManager.exe --dump out.txt files     # 所有文件 (*)
-.\build\RightKeyManager.exe --dump out.txt ext:.txt  # 某个扩展名的完整菜单
-.\build\RightKeyManager.exe --dump out.txt dirbg     # 文件夹空白处
-.\build\RightKeyManager.exe --dump out.txt msix      # Win11 MSIX 新式菜单项
-.\build\RightKeyManager.exe --dump out.txt shellnew  # 右键「新建」模板
-.\build\RightKeyManager.exe --dump out.txt sendto    # 右键「发送到」项目
-.\build\RightKeyManager.exe --dump out.txt all       # 全部（较慢）
-.\build\RightKeyManager.exe --selftest out.txt       # 自检：扫描 + 菜单 + 禁用/启用/删除/撤销
-.\build\RightKeyManager.exe --orphan out.txt         # 列出 HKCU 注册表残留（只读，不清理）
-.\build\RightKeyManager.exe --orphan-all out.txt     # 列出 HKCU + HKLM 全部注册表残留（只读）
+.\build\ContextMenuCleaner.exe --dump out.txt target:"C:\path\file.txt"   # 某个真实文件的完整菜单（注册表视角）
+.\build\ContextMenuCleaner.exe --dump out.txt target:"C:\Windows"         # 某个文件夹的完整菜单
+.\build\ContextMenuCleaner.exe --dump out.txt files     # 所有文件 (*)
+.\build\ContextMenuCleaner.exe --dump out.txt ext:.txt  # 某个扩展名的完整菜单
+.\build\ContextMenuCleaner.exe --dump out.txt dirbg     # 文件夹空白处
+.\build\ContextMenuCleaner.exe --dump out.txt msix      # Win11 MSIX 新式菜单项
+.\build\ContextMenuCleaner.exe --dump out.txt shellnew  # 右键「新建」模板
+.\build\ContextMenuCleaner.exe --dump out.txt sendto    # 右键「发送到」项目
+.\build\ContextMenuCleaner.exe --dump out.txt all       # 全部（较慢）
+.\build\ContextMenuCleaner.exe --selftest out.txt       # 自检：扫描 + 菜单 + 禁用/启用/删除/撤销
+.\build\ContextMenuCleaner.exe --orphan out.txt         # 列出 HKCU 注册表残留（只读，不清理）
+.\build\ContextMenuCleaner.exe --orphan-all out.txt     # 列出 HKCU + HKLM 全部注册表残留（只读）
 
 # 内部工作进程（GUI 会自动调用；也可以手工用来看真实菜单）
-.\build\RightKeyManager.exe --menudump menu.txt "C:\path\file.exe"
-.\build\RightKeyManager.exe --handlerdump handlers.txt "C:\path\file.exe" "{跳过的CLSID}"
+.\build\ContextMenuCleaner.exe --menudump menu.txt "C:\path\file.exe"
+.\build\ContextMenuCleaner.exe --handlerdump handlers.txt "C:\path\file.exe" "{跳过的CLSID}"
 ```
 
 支持的 scope：`files` `allfs` `dir` `dirbg` `drive` `drivebg` `desktop` `folder` `library` `ext:.xxx` `progid:xxx` `target:<路径>` `all`。
@@ -338,7 +342,7 @@ $env:W64DEVKIT = "C:\path\to\w64devkit"
 .\build.ps1 -Verbose
 ```
 
-运行 `build\RightKeyManager.exe` 即可，无须单独安装运行库。当前构建约 557 KiB，包含应用图标和清单。
+运行 `build\ContextMenuCleaner.exe` 即可，无须单独安装运行库。当前构建约 557 KiB，包含应用图标和清单。
 
 ### 图标与发布
 
@@ -353,7 +357,7 @@ pwsh -File .\tools\make-icon.ps1
 ```powershell
 pwsh -File .\build.ps1 -Publish
 if ($LASTEXITCODE) { throw 'Build failed' }
-Compress-Archive -LiteralPath .\build\RightKeyManager.exe -DestinationPath .\build\RightKeyManager.zip -Force
+Compress-Archive -LiteralPath .\build\ContextMenuCleaner.exe -DestinationPath .\build\ContextMenuCleaner-v1.0.0-x64.zip -Force
 ```
 
 `-Clean` 会清空整个 `build` 目录，包括可能存在的 `build\rkm-data`。若该目录存有实际备份，先将其另存到安全位置。
@@ -380,7 +384,7 @@ $LASTEXITCODE  # 0 表示通过
 
 - 工作区仅操作当前用户的注册项。普通命令通过 LegacyDisable 隐藏，COM 和 MSIX 处理器通过 Blocked 屏蔽，可能同时影响多个菜单。
 - 删除前生成 .reg 备份。涉及 Software\Classes、Explorer\FileExts 下的 OpenWithList，以及仅限 [A07](docs/FEATURES.md#pair) 校验通过的 OpenWithProgids 候选值。不会写入 UserChoice，也不会替用户指定新的默认应用。
-- 备份与撤销按批次保存。默认数据目录为 `%LOCALAPPDATA%\RightKeyManager`，不可写时回退到程序旁的 `rkm-data`。保留 journal.txt 和 backup 子目录。该目录下的文件是恢复数据，操作系统清理或手动移除后可能无法恢复。
+- 备份与撤销按批次保存。为兼容更名前的备份和设置，默认数据目录仍为 `%LOCALAPPDATA%\RightKeyManager`，不可写时回退到程序旁的 `rkm-data`。保留 journal.txt 和 backup 子目录。该目录下的文件是恢复数据，操作系统清理或手动移除后可能无法恢复。
 - 高级工具仍包含历史版本的系统级功能。新版工作区不会调用这些提权操作。
 
 ## 已知限制

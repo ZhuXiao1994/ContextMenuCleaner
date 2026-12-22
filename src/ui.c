@@ -2034,7 +2034,7 @@ void do_default_apps(HWND owner,int hint)
         WCHAR msg[400];
         wfmt(msg,400,en?L"Could not launch Default apps (Windows error %u).\r\nPress Win+I → Apps → Default apps.":
             L"未能打开默认应用设置（Windows 错误 %u）。\r\n请按 Win+I，进入「应用 → 默认应用」。",error);
-        MessageBoxW(owner,msg,L"RightKeyManager",MB_ICONWARNING|MB_OK);
+        MessageBoxW(owner,msg,L"ContextMenuCleaner",MB_ICONWARNING|MB_OK);
         return;
     }
     const WCHAR *text=en?L"Settings requested. If hidden, use Win+I → Apps → Default apps.":
@@ -3338,7 +3338,7 @@ static INT_PTR CALLBACK manage_prompt(HWND win, UINT msg, WPARAM wp, LPARAM lp)
         BOOL valid = app_filename(name);
         if (!valid) {
             MessageBoxW(win, en ? L"Enter just the .exe filename (up to 159 characters)." :
-                L"请输入完整的 .exe 文件名，不含路径，最多 159 个字符。", L"RightKeyManager", MB_OK);
+                L"请输入完整的 .exe 文件名，不含路径，最多 159 个字符。", L"ContextMenuCleaner", MB_OK);
             return TRUE;
         }
     }
@@ -3372,7 +3372,7 @@ static void history_review(HWND hwnd, const WCHAR *plan, const WCHAR *preview)
     BOOL en = lang_get() == LANG_EN;
     if (!plan || !preview) {
         MessageBoxW(hwnd, en ? L"No eligible history found. Enter a filename ending in .exe." :
-            L"未找到可清理的历史。请使用以 .exe 结尾的文件名。", L"RightKeyManager", MB_OK);
+            L"未找到可清理的历史。请使用以 .exe 结尾的文件名。", L"ContextMenuCleaner", MB_OK);
         return;
     }
     if (DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(302), hwnd,
@@ -3380,7 +3380,7 @@ static void history_review(HWND hwnd, const WCHAR *plan, const WCHAR *preview)
     BOOL ok = history_apply(plan, message, 900);
     refresh_entries();
     update_buttons();
-    MessageBoxW(hwnd, message, L"RightKeyManager", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    MessageBoxW(hwnd, message, L"ContextMenuCleaner", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
 }
 
 /* 软件管理窗口的行号直接对应后台快照，不从显示文本推断注册表路径。 */
@@ -3454,7 +3454,7 @@ static void manage_review(HWND win, AssocJob *job, BOOL keys)
         BOOL ready = history_subset(job->plan, &selected, &plan, &preview, en);
         sl_free(&selected);
         if (!ready) {
-            MessageBoxW(win, tr(ID_OP_FAILED), L"RightKeyManager", MB_OK | MB_ICONWARNING);
+            MessageBoxW(win, tr(ID_OP_FAILED), L"ContextMenuCleaner", MB_OK | MB_ICONWARNING);
             return;
         }
         INT_PTR choice = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(302), win,
@@ -3464,7 +3464,7 @@ static void manage_review(HWND win, AssocJob *job, BOOL keys)
         xfree(plan);
         if (choice != IDOK) return;
     }
-    MessageBoxW(win, msg[0] ? msg : tr(ID_OP_FAILED), L"RightKeyManager",
+    MessageBoxW(win, msg[0] ? msg : tr(ID_OP_FAILED), L"ContextMenuCleaner",
                 MB_OK | (changed ? MB_ICONINFORMATION : MB_ICONWARNING));
     /* 提交后快照过期，即使失败也重新查询后再操作。 */
     EndDialog(win, IDRETRY);
@@ -3644,7 +3644,7 @@ static void manage_pair_review(HWND win,AssocJob *job)
         o->extra,ext,o->key,ext,o->key);
     if (DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(302),win,pair_dialog,(LPARAM)preview)!=IDOK) return;
     BOOL ok=act_pair_clean(o,msg,900);
-    MessageBoxW(win,msg,L"RightKeyManager",MB_OK|(ok?MB_ICONINFORMATION:MB_ICONWARNING));
+    MessageBoxW(win,msg,L"ContextMenuCleaner",MB_OK|(ok?MB_ICONINFORMATION:MB_ICONWARNING));
     update_buttons();
     EndDialog(win,IDRETRY);
 }
@@ -3880,7 +3880,7 @@ static INT_PTR CALLBACK repair_dialog(HWND win, UINT msg, WPARAM wp, LPARAM lp)
                         MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return TRUE;
         BOOL ok=orph_still_valid(g->o) && orph_clean(g->o,result,900);
         MessageBoxW(win,*result?result:(en?L"Cannot verify the empty key. No change made.":L"无法确认该项仍为空，未修改。"),
-                    L"RightKeyManager",ok?MB_ICONINFORMATION:MB_ICONWARNING);
+                    L"ContextMenuCleaner",ok?MB_ICONINFORMATION:MB_ICONWARNING);
         if (ok) { refresh_entries(); rebuild_visible(); update_buttons(); }
         EndDialog(win,IDM_HEALTH);
     }
@@ -3959,7 +3959,7 @@ static INT_PTR CALLBACK catalog_dialog(HWND win, UINT msg, WPARAM wp, LPARAM lp)
             L"将本次扫描保存到本地并替换原基线？包含路径和命令参数，原有差异将清零。",
             en?L"Save baseline":L"保存基线",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES) {
             if (app_save_snapshot(&job->catalog)) EndDialog(win,IDCANCEL);
-            else MessageBoxW(win,en?L"Could not save baseline.":L"基线保存失败。",L"RightKeyManager",MB_ICONERROR);
+            else MessageBoxW(win,en?L"Could not save baseline.":L"基线保存失败。",L"ContextMenuCleaner",MB_ICONERROR);
         }
         return TRUE;
     }
@@ -4183,7 +4183,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (id == IDM_COMPARE) {
             if (!g_menu_valid || !g_view_menu || g_scope.id != SCOPE_TARGET || g_loading || g_assoc_thread) {
                 MessageBoxW(hwnd, lang_get() == LANG_EN ? L"Load a file menu first and wait for diagnostics to finish." :
-                    L"请先选中文件并等待菜单和诊断加载完成。", L"RightKeyManager", MB_OK);
+                    L"请先选中文件并等待菜单和诊断加载完成。", L"ContextMenuCleaner", MB_OK);
                 return 0;
             }
             discard_comparison();

@@ -5,7 +5,7 @@
 # Usage: pwsh -File tools/verify-ui.ps1
 
 param(
-    [string]$Exe = "$PSScriptRoot\..\build\RightKeyManager.exe",
+    [string]$Exe = "$PSScriptRoot\..\build\ContextMenuCleaner.exe",
     [int]$WaitSeconds = 3
 )
 
@@ -246,7 +246,7 @@ function Wait-Load([int]$timeoutSec = 120) {
 # is a kernel zombie the host still holds a handle to; it has no window and no
 # code, so it is skipped rather than waited for.
 for ($i = 0; $i -lt 40; $i++) {
-    $left = @(Get-Process RightKeyManager -ErrorAction SilentlyContinue |
+    $left = @(Get-Process ContextMenuCleaner -ErrorAction SilentlyContinue |
               Where-Object { $_.Threads.Count -gt 0 })
     if ($left.Count -eq 0) { break }
     foreach ($p in $left) { try { $p.Kill() } catch { } }
@@ -385,7 +385,7 @@ Write-Host "file target rows: $fileRows"
 Write-Host "target label: $($tlabel.Substring(0, [Math]::Min(140, $tlabel.Length)))"
 Write-Host "status: $($stat.Substring(0, [Math]::Min(140, $stat.Length)))"
 Check ($fileRows -gt 0) 'file target populates the list'
-Check ($tlabel -match 'RightKeyManager\.exe') 'target label shows the picked file'
+Check ($tlabel -match 'ContextMenuCleaner\.exe') 'target label shows the picked file'
 Check ($tlabel -match '文件') 'target label reports the item kind'
 Check ($dtxt -match '模拟菜单：') 'mock menu view is the default for a target'
 Check ($stat -match '模拟菜单') 'status bar reports the mock menu'

@@ -26,7 +26,7 @@ static const struct { const WCHAR *zh; const WCHAR *en; } g_tab[ID_COUNT] = {
     { L"确定", L"OK" },
     { L"取消", L"Cancel" },
     /* window title */
-    { L"RightKeyManager - 右键菜单管理器", L"RightKeyManager - Right-click Menu Manager" },
+    { L"ContextMenuCleaner - 右键菜单清理器", L"ContextMenuCleaner - Windows Context Menu Cleaner" },
     /* buttons */
     { L"选择文件…", L"Pick File…" },
     { L"选择文件夹…", L"Pick Folder…" },

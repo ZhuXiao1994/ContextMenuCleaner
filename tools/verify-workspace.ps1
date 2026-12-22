@@ -1,5 +1,5 @@
 # 只读 UI 探测。只打开预览并取消，禁止提交或撤销真实数据。
-param([string]$Exe="$PSScriptRoot\..\build\RightKeyManager.exe")
+param([string]$Exe="$PSScriptRoot\..\build\ContextMenuCleaner.exe")
 $ErrorActionPreference='Stop'
 $source=Get-Content "$PSScriptRoot\verify-ui.ps1" -Raw
 $helper=[regex]::Match($source,"(?s)Add-Type @'\r?\n(.*?)\r?\n'@")

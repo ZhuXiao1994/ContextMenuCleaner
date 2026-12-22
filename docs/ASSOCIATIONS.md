@@ -37,7 +37,7 @@
 
 ## 软件聚合查询
 
-在「工具 → 按软件反查菜单与关联」输入程序文件名，或执行 ./build/RightKeyManager.exe --defaults build/report.txt Notepad--.exe。查询异步运行，命令行输出英文。所有结果只读。
+在「工具 → 按软件反查菜单与关联」输入程序文件名，或执行 ./build/ContextMenuCleaner.exe --defaults build/report.txt Notepad--.exe。查询异步运行，命令行输出英文。所有结果只读。
 
 - 第 5 节按三个注册视图枚举 Classes 下的直接子项、Applications、SystemFileAssociations 及目录和驱动器背景。按命令的程序文件名或 COM 服务文件名匹配。静态命令含默认打开命令，计数允许重复视图，不能推断实际显示行数。
 - 同名 DLL 和 MSIX 包身份名整词匹配仅供排查。未解析的委托命令、不同名的扩展 DLL、访问受限的键和过长的类名可能漏报。

@@ -15,7 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = Join-Path $root 'build\RightKeyManager.exe'
+$exe = Join-Path $root 'build\ContextMenuCleaner.exe'
 $failed = 0
 
 function Step([string]$name, [scriptblock]$body) {
@@ -54,7 +54,7 @@ Step 'cleanup workspace' {
 Step 'headless self-test' {
     # A process with no threads left is a kernel zombie the host still holds a
     # handle to: it has no window and no code, and Kill() on it is denied.
-    Get-Process RightKeyManager -ErrorAction SilentlyContinue |
+    Get-Process ContextMenuCleaner -ErrorAction SilentlyContinue |
         Where-Object { $_.Threads.Count -gt 0 } |
         ForEach-Object { try { $_.Kill() } catch { } }
     Start-Sleep -Milliseconds 500

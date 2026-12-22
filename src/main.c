@@ -202,7 +202,7 @@ static int run_orphan(const WCHAR *outfile, BOOL include_hklm)
     DWORD total = 0;
 
     buf_init(&b);
-    buf_addw(&b, L"# RightKeyManager registry leftovers\r\n");
+    buf_addw(&b, L"# ContextMenuCleaner registry leftovers\r\n");
     wfmt(line, 1600, L"# os: %s  hklm=%u\r\n", os_label(), include_hklm ? 1u : 0u);
     buf_addw(&b, line);
 
@@ -262,7 +262,7 @@ static int run_selftest(const WCHAR *outfile)
     }
 
     buf_init(&b);
-    buf_addw(&b, L"RightKeyManager self-test\r\n=========================\r\n\r\n");
+    buf_addw(&b, L"ContextMenuCleaner self-test\r\n=========================\r\n\r\n");
 
     el_init(&list);
     sc.id = SCOPE_ALLFILES;

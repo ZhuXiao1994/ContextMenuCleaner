@@ -488,7 +488,7 @@ static void switch_view(UINT next,BOOL folder_back)
     expanded=views[slot].open;
     loaded=views[slot].ready;
     switching=TRUE;
-    SetWindowTextW(mainwin,Z("右键菜单管理器  ·  RightKeyManager","RightKeyManager"));
+    SetWindowTextW(mainwin,Z("右键菜单清理器  ·  ContextMenuCleaner","ContextMenuCleaner"));
     for (int i=0;i<6;i++) label(SIDE+i,page_title(i));
     label(TITLE,page_title(page));
     label(QUERY,page<=BY_FOLDER?inputs[page]:L"");

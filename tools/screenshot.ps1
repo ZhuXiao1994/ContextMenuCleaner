@@ -1,10 +1,10 @@
-# tools/screenshot.ps1 - launch RightKeyManager, wait, and capture just its window
+# tools/screenshot.ps1 - launch ContextMenuCleaner, wait, and capture just its window
 # to a PNG so the UI can be verified without a human looking at the screen.
 #
 # Usage: pwsh -File tools/screenshot.ps1 -Out build\shot.png [-WaitSeconds 3]
 
 param(
-    [string]$Exe = "$PSScriptRoot\..\build\RightKeyManager.exe",
+    [string]$Exe = "$PSScriptRoot\..\build\ContextMenuCleaner.exe",
     [string]$Out = "$PSScriptRoot\..\build\shot.png",
     [int]$WaitSeconds = 3,
     [switch]$KeepRunning

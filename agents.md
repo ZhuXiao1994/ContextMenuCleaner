@@ -14,7 +14,7 @@
 
 ## 1. 项目是什么
 
-一个用 **C11** 写的、**无 CRT、无第三方库**、当前约 **557 KiB** 的 Windows 右键菜单管理器。
+一个用 **C11** 写的、**无 CRT、无第三方库**、当前约 **557 KiB** 的 Windows 右键菜单清理器。
 
 - 读注册表 + 让系统自己搭出真实右键菜单（`IContextMenu`），把「菜单里的一行」对应回「注册表项 / COM 处理器」。
 - 动作：**禁用 / 启用**（静态动词，写 `LegacyDisable` 影子键）、**屏蔽 / 撤销**（COM 处理器，写 `Shell Extensions\Blocked`）、**删除**（仅 HKCU，删前强制备份）、**清理「打开方式」**（任何 `KIND_OPENWITH` 行都可清：删掉 `FileExts\<ext>\OpenWithList` 里这条历史记录；**仅当** `Applications\<exe>` 指向的程序文件已不存在时，才把那个注册项整键删掉）、**备份 / 撤销**。
@@ -35,7 +35,7 @@ $env:W64DEVKIT = "C:\path\to\w64devkit"
 .\build.ps1 -Verbose
 ```
 
-产物：`build\RightKeyManager.exe`。`-Clean` 会清空整个 build 目录，包括 rkm-data 中可能存在的真实备份。日常构建无需使用该选项。
+产物：`build\ContextMenuCleaner.exe`。`-Clean` 会清空整个 build 目录，包括 rkm-data 中可能存在的真实备份。日常构建无需使用该选项。
 
 用 `pwsh -File build.ps1 -Publish` 发布到当前用户程序目录。替换 `icon.png` 后先执行 `pwsh -File tools\make-icon.ps1`，同时提交 `src\rkm.ico`。打包步骤见 [README](README.md#图标与发布)。
 
@@ -52,11 +52,11 @@ pwsh -File tools\test.ps1
 ### 命令行（调试利器）
 
 ```powershell
-.\build\RightKeyManager.exe --dump out.txt target:"C:\path\file.exe"  # 注册表视角的完整菜单
-.\build\RightKeyManager.exe --dump out.txt ext:.txt                   # 某个扩展名
-.\build\RightKeyManager.exe --menudump menu.txt "C:\path\file.exe"    # 真实菜单（系统搭的）
-.\build\RightKeyManager.exe --handlerdump h.txt "C:\path\file.exe" "" # 每个处理器贡献了哪些项
-.\build\RightKeyManager.exe --selftest out.txt                        # 无界面自检
+.\build\ContextMenuCleaner.exe --dump out.txt target:"C:\path\file.exe"  # 注册表视角的完整菜单
+.\build\ContextMenuCleaner.exe --dump out.txt ext:.txt                   # 某个扩展名
+.\build\ContextMenuCleaner.exe --menudump menu.txt "C:\path\file.exe"    # 真实菜单（系统搭的）
+.\build\ContextMenuCleaner.exe --handlerdump h.txt "C:\path\file.exe" "" # 每个处理器贡献了哪些项
+.\build\ContextMenuCleaner.exe --selftest out.txt                        # 无界面自检
 ```
 
 `--menudump` / `--handlerdump` 是 GUI 内部调用的 worker 子进程，也可以手工跑来看真实菜单。
@@ -176,7 +176,7 @@ COM 处理器在运行时生成菜单项，注册表里没有每项一个键。�
 1. **先跑一遍测试**确认基线是绿的：`pwsh -File tools\test.ps1`。
 2. 定位改动点（见 §3 模块地图、§5 ui.c 速览）。
 3. 改完**构建**：`.\build.ps1`（必须零警告）。
-4. 跑**无界面自检**：`.\build\RightKeyManager.exe --selftest out.txt`，看 `out.txt` 里有没有 `FAIL`。
+4. 跑**无界面自检**：`.\build\ContextMenuCleaner.exe --selftest out.txt`，看 `out.txt` 里有没有 `FAIL`。
 5. 跑**完整测试**：`pwsh -File tools\test.ps1`。
 6. 涉及真实菜单/处理器归属的改动，用 `--menudump`/`--handlerdump` 手工验证。
 

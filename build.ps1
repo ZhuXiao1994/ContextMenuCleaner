@@ -1,4 +1,4 @@
-# RightKeyManager build script
+# ContextMenuCleaner build script
 #
 # Toolchain: portable w64devkit (MinGW-w64 GCC), no MSVC / no admin required.
 #   https://github.com/skeeto/w64devkit/releases
@@ -123,7 +123,7 @@ $libs = @('-lkernel32', '-luser32', '-ladvapi32', '-lcomctl32', '-lshell32', '-l
 
 $sources = Get-ChildItem (Join-Path $root 'src\*.c') | ForEach-Object { $_.FullName }
 
-$target = Join-Path $out 'RightKeyManager.exe'
+$target = Join-Path $out 'ContextMenuCleaner.exe'
 if ($HistoryTest) {
     $sources = @($sources | Where-Object { (Split-Path $_ -Leaf) -notin 'main.c','act.c','history.c','pair.c' })
     $sources += Join-Path $root 'tools\history-test.c'
@@ -174,9 +174,9 @@ if ($Verbose) {
 
 # 发布到当前用户的应用目录，保留项目内的测试数据，不修改文件权限。
 if ($Publish -and !$HistoryTest) {
-    $dir = Join-Path $env:LOCALAPPDATA 'Programs\RightKeyManager'
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\ContextMenuCleaner'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    $release = Join-Path $dir 'RightKeyManager.exe'
+    $release = Join-Path $dir 'ContextMenuCleaner.exe'
     Copy-Item -LiteralPath $target -Destination $release
     if ((Get-FileHash $target).Hash -ne (Get-FileHash $release).Hash) { throw 'Published file verification failed' }
     Write-Host "Published $release"
