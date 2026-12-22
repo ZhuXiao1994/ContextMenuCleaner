@@ -37,7 +37,7 @@ $env:W64DEVKIT = "C:\path\to\w64devkit"
 
 产物：`build\ContextMenuCleaner.exe`。`-Clean` 会清空整个 build 目录，包括 rkm-data 中可能存在的真实备份。日常构建无需使用该选项。
 
-用 `pwsh -File build.ps1 -Publish` 发布到当前用户程序目录。替换 `icon.png` 后先执行 `pwsh -File tools\make-icon.ps1`，同时提交 `src\rkm.ico`。打包步骤见 [README](README.md#图标与发布)。
+用 `pwsh -File build.ps1 -Publish` 发布到当前用户程序目录。替换 `icon.png` 后先执行 `pwsh -File tools\make-icon.ps1`，同时提交 `src\rkm.ico`。打包步骤见 [README](README.zh-CN.md#图标与发布)。
 
 ### 测试
 

@@ -1,3 +1,5 @@
+[English](FEATURES.en.md) · **简体中文** · [项目首页](../README.zh-CN.md)
+
 # ContextMenuCleaner 功能手册
 
 由 [www.tiredwork.icu](https://www.tiredwork.icu/) 开发 · [MIT 开源协议](../LICENSE)
@@ -59,7 +61,7 @@
 2. 点「恢复最近一次」并确认。要恢复更早的批次，先逐次恢复更新的批次。遇到冲突会停止并保留剩余进度。
 3. 重新查找并在资源管理器中验证。系统设置里手动改过的默认程序不在恢复范围内。
 
-「打开备份文件夹」可查看备份。为兼容旧版，默认数据目录仍为 `%LOCALAPPDATA%\RightKeyManager`。不可写时可能使用程序旁的 `rkm-data`。请一起保留 `journal.txt` 和 `backup` 目录。若提示低完整性，只能预览，请按 [README](../README.md#图标与发布) 发布后再使用。
+「打开备份文件夹」可查看备份。为兼容旧版，默认数据目录仍为 `%LOCALAPPDATA%\RightKeyManager`。不可写时可能使用程序旁的 `rkm-data`。请一起保留 `journal.txt` 和 `backup` 目录。若提示低完整性，只能预览，请按 [README](../README.zh-CN.md#图标与发布) 发布后再使用。
 
 <a id="settings"></a>
 ## W06 设置

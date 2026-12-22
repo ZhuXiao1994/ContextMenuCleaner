@@ -1,3 +1,5 @@
+[English](WORKSPACE.en.md) · **简体中文** · [项目首页](../README.zh-CN.md)
+
 # 清理范围与故障排查
 
 操作入口见[功能手册](FEATURES.md)。
