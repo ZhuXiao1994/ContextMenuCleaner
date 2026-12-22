@@ -1,5 +1,7 @@
 # 文件关联诊断与清理验证规划
 
+> 本文保留历史设计和规划。当前六页操作见[功能手册](FEATURES.md)，默认窗口实现见 [workspace.c](../src/workspace.c)。下文双模式与工具菜单仅适用于旧版高级窗口。
+
 ## 问题与目标
 
 以 .jsonl 的打开方式为验收案例。历史记录已无 Notepad--，但 UserChoice 仍指向 Applications\Notepad--.exe，扩展名默认值和 OpenWithProgids 都引用 jsonl_auto_file，其 shell\open\command 指向已不存在的文件。仅凭注册表不能断言 Explorer 选取了哪条来源。另有所有文件下的 RkmProbeTmp 空动词。
